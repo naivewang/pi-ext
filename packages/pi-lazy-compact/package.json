@@ -1,6 +1,6 @@
 {
   "name": "pi-lazy-compact",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Context-spill compaction for pi: zero-LLM compaction (instant, cannot 400, full-session dump), lazy re-read via history_pull, bounded spill doc. Strictly deprecates pi's default LLM compaction.",
   "keywords": [
     "pi-package",

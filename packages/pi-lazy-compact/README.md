@@ -92,6 +92,30 @@ prefix shape changes). The other lever is pi's `compaction.keepRecentTokens`
 (default 20000) — the kept tail is the prefill floor; the spill makes
 smaller tails safe because detail is pullable.
 
+### 0.3.2 patch — re-read fidelity
+
+Field feedback from a long-running session (80+ spills) showed the re-read
+path truncating exactly the content it exists to recover:
+
+- **`history_pull` returned 2KB previews.** It reused pi's
+  `serializeConversation`, which caps every tool result at 2000 chars, under
+  a 12,000-char total cap. Pulled test output / error text / file contents
+  came back truncated. New `serializeFaithful`: same format, zero
+  truncation; the total cap is now 200,000 chars — a headroom-sized guard
+  (fits the post-spill context window), not a preview size.
+- **Dumps were not byte-complete** (same 2KB cap — real dumps carried a
+  dozen `…truncated` markers). Dumps now carry the full pre-spill context
+  verbatim. Wording fixed to match: a dump is the *pre-spill* context;
+  regions spilled by older compactions live in their own dumps and in the
+  raw session file.
+- **The chain-start sentinel was false at depth.** "this is the first
+  spill" was inherited verbatim into every later doc. It is now a statement
+  that stays true at any depth, and old sentinels self-heal on the next
+  spill.
+- **The doc parser now recognizes early-0.3.0 field docs** (plain header,
+  no `— context spill` suffix) instead of carrying them verbatim as foreign
+  legacy summaries.
+
 ---
 
 ## Background: why pi's compaction costs two full prefills

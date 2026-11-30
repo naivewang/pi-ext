@@ -22,6 +22,7 @@ import {
 	buildSpillDump,
 	buildSpillDoc,
 	parseSpillDoc,
+	serializeFaithful,
 	extractAck,
 	isPrefixLineageIntact,
 	makeInstruction,
@@ -351,7 +352,9 @@ test("buildSpillDoc: re-read channels + head-ups + digest + pullable archive (fr
 	assert.match(doc, /1\. `history_pull\(from, to\?\)` with a span/);
 	assert.match(doc, /2\. Full spill dump: \/home\/u\/\.pi\/agent\/lazy-compact\/dumps\/sess-1-123\.md/);
 	assert.match(doc, /3\. Raw session file: \/home\/u\/\.pi\/agent\/sessions\/sess-1\.jsonl/);
-	assert.match(doc, /No previous summary exists/);
+	assert.match(doc, /full pre-spill context — read it with your file tools/);
+	assert.match(doc, /Condensed history begins with this spill/);
+	assert.doesNotMatch(doc, /first spill/i);
 	assert.match(doc, /## Region digest \(deterministic\)/);
 	assert.match(doc, /- read: a\.ts, b\.md/);
 	assert.match(doc, /- modified: c\.ts/);
@@ -582,4 +585,88 @@ test("truncate: caps and marks the cut", () => {
 	assert.ok(t.startsWith("a".repeat(MAX_PULL_CHARS)));
 	assert.match(t, /…\[truncated 10 chars — pull a narrower span\]/);
 	assert.doesNotMatch(truncate("short", MAX_PULL_CHARS), /truncated/);
+});
+
+// ---------------------------------------------------------------------------
+// 0.3.2 — re-read fidelity: faithful serializer + true chain-start sentinel
+// ---------------------------------------------------------------------------
+
+test("serializeFaithful: a 10k-char tool result survives intact (no 2KB preview)", () => {
+	const big = "line ".repeat(2000); // 10,000 chars
+	const out = serializeFaithful([
+		{ role: "user", content: "run the failing suite" },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "ok, running" },
+				{ type: "toolCall", name: "bash", arguments: { command: "node --test" } },
+			],
+		},
+		{ role: "toolResult", content: [{ type: "text", text: big }], isError: false },
+	]);
+	assert.match(out, /\[User\]: run the failing suite/);
+	assert.match(out, /\[Assistant\]: ok, running/);
+	assert.match(out, /bash\(command="node --test"\)/);
+	assert.match(out, /\[Tool result\]: /);
+	assert.ok(out.includes(big), "full tool result present, not truncated");
+	assert.doesNotMatch(out, /truncated/i);
+});
+
+test("serializeFaithful: error flag and blank messages handled", () => {
+	const out = serializeFaithful([
+		{ role: "user", content: "" },
+		{ role: "toolResult", content: "boom: exit 1", isError: true },
+	]);
+	assert.match(out, /\[Tool result \(error\)\]: boom: exit 1/);
+	assert.equal(serializeFaithful([]), "");
+});
+
+test("MAX_PULL_CHARS is a headroom-sized guard, not a 12KB preview", () => {
+	assert.equal(MAX_PULL_CHARS, 200_000);
+});
+
+test("chain-start sentinel stays true at any depth (no 'first spill' lie)", () => {
+	const doc1 = buildSpillDoc({
+		archive: [{ from: "a1", to: "a9", label: "u1", entries: 9 }],
+		tokensBefore: 1000,
+	});
+	assert.match(doc1, /Condensed history begins with this spill/);
+	const doc2 = buildSpillDoc({
+		previousDoc: doc1,
+		archive: [{ from: "b1", to: "b9", label: "u2", entries: 9 }],
+		tokensBefore: 2000,
+	});
+	const doc3 = buildSpillDoc({
+		previousDoc: doc2,
+		archive: [{ from: "c1", to: "c9", label: "u3", entries: 9 }],
+		tokensBefore: 3000,
+	});
+	assert.match(doc3, /Condensed history begins with this spill/);
+	assert.doesNotMatch(doc3, /first spill/i);
+});
+
+test("migration: a 0.3.0/0.3.1 doc with the old sentinel self-heals on next spill", () => {
+	const oldDoc = [
+		"# Session summary (lazy-compact)",
+		"",
+		"## Head-ups",
+		"",
+		"No previous summary exists — this is the first spill, so there is no condensed older history. The Archive below is the only record of the spilled region.",
+		"",
+		"## Region digest (deterministic)",
+		"",
+		"- read: x.ts",
+		"",
+		"## Archive",
+		"",
+		'- ["a1" → "z1"] "old" (10 entries)',
+	].join("\n");
+	const doc = buildSpillDoc({
+		previousDoc: oldDoc,
+		archive: [{ from: "n1", to: "n9", label: "u", entries: 9 }],
+		tokensBefore: 500,
+	});
+	assert.match(doc, /Condensed history begins with this spill/);
+	assert.doesNotMatch(doc, /this is the first spill/);
+	assert.match(doc, /Past regions/);
 });

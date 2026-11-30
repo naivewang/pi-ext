@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2
+
+**Re-read fidelity — the re-read channels now actually deliver.** Field feedback from a long-running session (80+ spills) showed the re-read path truncating exactly the content it exists to recover. All fixes below are bug fixes; no design change.
+
+- **`history_pull` no longer truncates.** It reused pi's `serializeConversation`, which caps every tool result at 2000 chars, on top of a 12,000-char total cap — a pull of test output / error text / file contents returned 2KB previews. New `serializeFaithful` in core: same format, zero truncation. `MAX_PULL_CHARS` raised 12,000 → 200,000 (a headroom-sized guard — fits the post-spill context window — not a preview size).
+- **Spill dumps are byte-complete.** Dumps used the same 2KB-capped serializer (real dumps carried 14+ `…characters truncated` markers). Dumps now use `serializeFaithful` — the full pre-spill context, verbatim.
+- **Chain-start sentinel is true at any depth.** The old sentinel ("No previous summary exists — this is the first spill…") was inherited verbatim into every later doc — a false statement in doc #80. Replaced with "Condensed history begins with this spill — nothing older than the Past regions below was ever kept or summarized." (true at any depth), with one-time migration: old sentinels in inherited head-ups are rewritten on the next spill.
+- **Doc parser recognizes early-0.3.0 field docs.** They use the plain `# Session summary (lazy-compact)` header (no `— context spill` suffix); the parser treated them as foreign legacy summaries and carried them verbatim (the nesting bug 0.3.1 fixed, resurrected for field docs). Both headers are now recognized; the plain form additionally requires a `## Head-ups` section so foreign docs are never misparsed.
+- Wording fixed to match reality: dumps are the *pre-spill* context (regions spilled by older compactions live in their own dumps + the raw session file), said so in the dump header and the doc's re-read channel.
+
 ## 0.3.1
 
 - **Spill doc no longer nests.** 0.3.0 embedded the previous compaction doc verbatim under Head-ups, so each spill carried the whole previous doc (and the one before, …) — the doc grew without bound and the post-compaction prefill shrank only slowly. `buildSpillDoc` now flattens the previous doc (deterministic `parseSpillDoc`): innermost head-ups kept, every older region folded into one compact *Past regions* line (spans stay pullable), Archive carries only the current region. Doc size is bounded: constant head-ups + one small line per spill.

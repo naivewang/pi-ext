@@ -42,7 +42,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	convertToLlm,
-	serializeConversation,
 	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionToolContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -53,6 +52,7 @@ import {
 	buildArchiveIndex,
 	buildSpillDoc,
 	buildSpillDump,
+	serializeFaithful,
 	spanEndId,
 	truncate,
 	type EntryLike,
@@ -174,7 +174,11 @@ export default function lazyCompact(pi: ExtensionAPI) {
 			const messages = slice.flatMap((e) =>
 				e.type === "message" ? sessionEntryToContextMessages(e) : [],
 			);
-			const text = serializeConversation(convertToLlm(messages));
+			// 0.3.2: faithful serialization — pi's serializeConversation caps
+			// every tool result at 2000 chars, which would truncate exactly the
+			// content (test output, error text, file contents) that a pull exists
+			// to recover.
+			const text = serializeFaithful(convertToLlm(messages) as never);
 			return {
 				content: [
 					{
@@ -228,8 +232,10 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					tokensBefore: preparation.tokensBefore,
 					previousSummary: preparation.previousSummary,
 					archive,
-					transcript: serializeConversation(
-						convertToLlm(projection.messages) as unknown as Parameters<typeof serializeConversation>[0],
+					// 0.3.2: faithful — the dump must be byte-complete for the
+					// pre-spill context (no 2KB tool-result previews).
+					transcript: serializeFaithful(
+						convertToLlm(projection.messages) as never,
 					),
 				});
 				dumpPath = join(dir, `${sessionId}-${Date.now()}.md`);

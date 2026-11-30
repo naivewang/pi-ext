@@ -45,7 +45,11 @@ export interface EntryLike {
 
 export const MIN_SUMMARY_CHARS = 80;
 export const MAX_SUMMARY_CHARS = 24_000;
-export const MAX_PULL_CHARS = 12_000;
+// 0.3.2: was 12_000 — the re-read path must be faithful. A full span can
+// carry large tool results (test output, file contents); 200k chars
+// (~50k tokens) fits the post-spill headroom and still guards against
+// pathological spans.
+export const MAX_PULL_CHARS = 200_000;
 export const ACK_TOOL_NAME = "compact_ack";
 export const PULL_TOOL_NAME = "history_pull";
 /**
@@ -398,9 +402,63 @@ export function truncate(text: string, max: number): string {
 }
 
 // ---------------------------------------------------------------------------
+// Faithful serialization (0.3.2): pi's serializeConversation() truncates
+// every tool result to 2000 chars — fine for ITS summarization use, but the
+// re-read channels (history_pull, spill dump) must return full content, or
+// "re-read, don't remember" degrades to "re-read a 2KB preview". Same
+// format as pi's serializer, zero truncation.
+// ---------------------------------------------------------------------------
+
+export function serializeFaithful(
+	messages: Array<{ role: string; content: unknown; isError?: boolean }>,
+): string {
+	const textOf = (content: unknown): string => {
+		if (typeof content === "string") return content;
+		if (Array.isArray(content))
+			return (content as Array<{ type?: string; text?: string }>)
+				.filter((b) => b && b.type === "text" && typeof b.text === "string")
+				.map((b) => b.text as string)
+				.join("\n");
+		return "";
+	};
+	const parts: string[] = [];
+	for (const msg of messages) {
+		if (msg.role === "user") {
+			const content = textOf(msg.content);
+			if (content) parts.push(`[User]: ${content}`);
+		} else if (msg.role === "assistant") {
+			const blocks = (Array.isArray(msg.content) ? msg.content : []) as Array<{
+				type?: string;
+				name?: string;
+				arguments?: Record<string, unknown>;
+			}>;
+			const toolCalls: string[] = [];
+			for (const b of blocks) {
+				if (b && b.type === "toolCall" && b.name) {
+					const argsStr = Object.entries(b.arguments ?? {})
+						.map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+						.join(", ");
+					toolCalls.push(`${b.name}(${argsStr})`);
+				}
+			}
+			const text = textOf(msg.content);
+			if (text) parts.push(`[Assistant]: ${text}`);
+			if (toolCalls.length)
+				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
+		} else if (msg.role === "toolResult") {
+			const content = textOf(msg.content);
+			if (content)
+				parts.push(`[Tool result${msg.isError ? " (error)" : ""}]: ${content}`);
+		}
+	}
+	return parts.join("\n\n");
+}
+
+// ---------------------------------------------------------------------------
 // Context spill dump (0.3.0): written on EVERY compaction — the full
-// session context on disk. The definitive re-read source and a seed for a
-// fresh session if ever wanted.
+// pre-spill session context on disk: the re-read source for the region
+// spilled NOW (older regions live in older dumps) and a seed for a fresh
+// session if ever wanted.
 // ---------------------------------------------------------------------------
 
 export interface SpillDumpOptions {
@@ -433,12 +491,13 @@ export function buildSpillDump(o: SpillDumpOptions): string {
 	sections.push(
 		[
 			"The session CONTINUES — the compaction was a deterministic context spill",
-			"(no LLM call, nothing summarized away). This file is the complete",
-			"re-read source: the transcript below is the full compaction-aware",
-			"session context — previous compaction summaries included. Feed it (or",
-			"its relevant sections) to a new session if you ever want to start",
-			"fresh. Everything else (raw entries, other branches) remains in the",
-			"session file referenced above.",
+			"(no LLM call, nothing summarized away). The transcript below is the",
+			"FULL CONTEXT AS IT STOOD BEFORE THIS SPILL — previous compaction",
+			"summaries included. Regions spilled by OLDER compactions are not",
+			"restated here: they live in their own dumps (same directory) and in",
+			"the raw session file. Feed this file (or its relevant sections) to a",
+			"new session if you ever want to start fresh. Everything else (raw",
+			"entries, other branches) remains in the session file referenced above.",
 		].join("\n"),
 	);
 	if (o.previousSummary) {
@@ -454,7 +513,7 @@ export function buildSpillDump(o: SpillDumpOptions): string {
 		sections.push(archiveLines);
 	}
 	sections.push("");
-	sections.push("## Full current session context");
+	sections.push("## Full pre-spill session context");
 	sections.push("");
 	sections.push(o.transcript);
 	return sections.join("\n") + "\n";
@@ -483,7 +542,13 @@ export interface SpillDocParse {
 }
 
 export function parseSpillDoc(doc: string): SpillDocParse {
-	const isSpill = doc.includes("# Session summary (lazy-compact — context spill)");
+	// 0.3.2: early 0.3.0 field docs used the plain header (no "— context
+	// spill" suffix). Accept both — the plain form additionally requires one
+	// of our section markers so foreign docs are never misparsed.
+	const isSpill =
+		doc.includes("# Session summary (lazy-compact — context spill)") ||
+		(doc.includes("# Session summary (lazy-compact)") &&
+			doc.includes("## Head-ups"));
 	if (!isSpill) {
 		return { isSpill: false, pastRegionLines: [], regions: [], legacySummary: doc };
 	}
@@ -543,7 +608,13 @@ export interface SpillDocOptions {
 	modifiedFiles?: string[];
 }
 
-const FIRST_SPILL_HEADUPS =
+// 0.3.2: the sentinel must stay TRUE in every doc of the chain. The old
+// wording ("this is the first spill") was copied verbatim into doc #80, where
+// it is a false statement. This one remains true at any depth: the chain
+// really does start at the first spill.
+const CHAIN_START_HEADUPS =
+	"Condensed history begins with this spill — nothing older than the Past regions below was ever kept or summarized.";
+const LEGACY_FIRST_SPILL_SENTINEL =
 	"No previous summary exists — this is the first spill, so there is no condensed older history. The Archive below is the only record of the spilled region.";
 
 export function buildSpillDoc(o: SpillDocOptions): string {
@@ -557,7 +628,7 @@ export function buildSpillDoc(o: SpillDocOptions): string {
 	if (o.previousDoc?.trim()) {
 		const prev = parseSpillDoc(o.previousDoc);
 		if (prev.isSpill) {
-			headups = prev.headups || FIRST_SPILL_HEADUPS;
+			headups = prev.headups || CHAIN_START_HEADUPS;
 			pastRegionLines = [...prev.pastRegionLines];
 			for (const r of prev.regions) {
 				pastRegionLines.push(
@@ -569,18 +640,21 @@ export function buildSpillDoc(o: SpillDocOptions): string {
 		} else {
 			// Legacy (LLM) summary: bounded by the model's own output —
 			// carry it verbatim as the head-ups, start fresh past-regions.
-			headups = prev.legacySummary!.trim() || FIRST_SPILL_HEADUPS;
+			headups = prev.legacySummary!.trim() || CHAIN_START_HEADUPS;
 		}
 	} else {
-		headups = FIRST_SPILL_HEADUPS;
+		headups = CHAIN_START_HEADUPS;
 	}
+	// One-time migration: rewrite the false "first spill" sentence inherited
+	// from 0.3.0/0.3.1 docs.
+	if (headups.trim() === LEGACY_FIRST_SPILL_SENTINEL) headups = CHAIN_START_HEADUPS;
 
 	const first = o.archive[0];
 	const reRead: string[] = [
 		`1. \`${PULL_TOOL_NAME}(from, to?)\` with a span from the Archive below or a Past regions line${first ? ` (e.g. \`from: "${first.from}"\`)` : ""}`,
 	];
 	let n = 2;
-	if (o.dumpPath) reRead.push(`${n++}. Full spill dump: ${o.dumpPath} (complete session context — read it with your file tools)`);
+	if (o.dumpPath) reRead.push(`${n++}. Full spill dump: ${o.dumpPath} (full pre-spill context — read it with your file tools)`);
 	if (o.sessionFile) reRead.push(`${n++}. Raw session file: ${o.sessionFile}`);
 	const digest: string[] = [];
 	if (o.readFiles?.length) digest.push(`- read: ${o.readFiles.join(", ")}`);

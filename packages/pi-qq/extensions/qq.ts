@@ -145,13 +145,14 @@ export const config = {
 	 * internals (_buildIndex, _rewriteFile, byId, fileEntries, leafId), so a
 	 * version is added only after confirming those methods are unchanged
 	 * (1.1.0, 1.2.0, 1.3.0, 1.4.0, the whole 1.5 line 1.5.0–1.5.2, whose
-	 * SessionManager is byte-identical across all three, and 1.6.0, whose
-	 * _buildIndex/_rewriteFile/fileEntries/byId/leafId were re-verified:
+	 * SessionManager is byte-identical across all three, 1.6.0, and 1.7.0,
+	 * whose _buildIndex/_rewriteFile/fileEntries/byId/leafId were re-verified:
 	 * _buildIndex still clears+rebuilds byId/labels/leaf from fileEntries and
-	 * pins the leaf to the last non-"session" entry). On any other pi the
-	 * patch does not install and drops degrade to an in-place rewind.
+	 * pins the leaf to the last non-"session" entry; _rewriteFile still
+	 * rewrites the session file as JSONL over fileEntries). On any other pi
+	 * the patch does not install and drops degrade to an in-place rewind.
 	 */
-	patchTargetPiVersions: ["1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0"],
+	patchTargetPiVersions: ["1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.7.0"],
 };
 
 // ── True deletion of dismissed threads: additive SessionManager self-patch ──

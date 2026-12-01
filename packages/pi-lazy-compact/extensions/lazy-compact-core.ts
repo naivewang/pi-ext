@@ -402,6 +402,32 @@ export function truncate(text: string, max: number): string {
 }
 
 // ---------------------------------------------------------------------------
+// Tail-start alignment (0.3.3): pi's cut may land MID-TURN, at an assistant
+// entry. The kept tail then starts with an assistant message that references
+// context that was just spilled — and the doc (a USER message) appears to be
+// "answered" by an orphaned mid-task reply. Weak models anchor on the first
+// visible turn; a user request is a clean few-shot, that is not. Advance the
+// cut to the next user message, so the tail begins at a clean turn boundary.
+// Bounded scan; falls back to pi's cut when no user message is near.
+// No-op when the cut already lands on a user message (or the id is unknown).
+// ---------------------------------------------------------------------------
+
+export function alignTailStart(
+	entries: EntryLike[],
+	firstKeptEntryId: string,
+	maxScan = 25,
+): string {
+	const i = entries.findIndex((e) => e.id === firstKeptEntryId);
+	if (i < 0) return firstKeptEntryId;
+	const end = Math.min(entries.length, i + maxScan);
+	for (let j = i; j < end; j++) {
+		const m = entries[j].message;
+		if (m && typeof m === "object" && m.role === "user") return entries[j].id;
+	}
+	return firstKeptEntryId;
+}
+
+// ---------------------------------------------------------------------------
 // Faithful serialization (0.3.2): pi's serializeConversation() truncates
 // every tool result to 2000 chars — fine for ITS summarization use, but the
 // re-read channels (history_pull, spill dump) must return full content, or
@@ -660,15 +686,29 @@ export function buildSpillDoc(o: SpillDocOptions): string {
 	if (o.readFiles?.length) digest.push(`- read: ${o.readFiles.join(", ")}`);
 	if (o.modifiedFiles?.length) digest.push(`- modified: ${o.modifiedFiles.join(", ")}`);
 	const digestSection = digest.length ? `\n## Region digest (deterministic)\n\n${digest.join("\n")}\n` : "";
-	const pastSection = pastRegionLines.length
-		? `\n## Past regions (already spilled — spans still pullable)\n\n${pastRegionLines.join("\n")}\n`
+	// 0.3.3: bound the past-regions section. One line per spill is linear, not
+	// bounded — at 80 spills the doc carries 80 low-signal span lines. Keep
+	// the 20 newest (the ones actually reachable in practice); older span IDs
+	// remain recoverable from their spill dumps (same directory) and the raw
+	// session file.
+	const PAST_LINES_KEEP = 20;
+	let pastShown = pastRegionLines;
+	if (pastRegionLines.length > PAST_LINES_KEEP) {
+		const older = pastRegionLines.length - PAST_LINES_KEEP;
+		pastShown = [
+			`- ${older} older regions (span IDs in their spill dumps — same directory as the dump above — and in the raw session file)`,
+			...pastRegionLines.slice(-PAST_LINES_KEEP),
+		];
+	}
+	const pastSection = pastShown.length
+		? `\n## Past regions (already spilled — spans still pullable)\n\n${pastShown.join("\n")}\n`
 		: "";
 	return `# Session summary (lazy-compact — context spill)
 
-Older history was SPILLED, not summarized (no LLM call — zero loss: the raw messages remain in the session file). Do not assume you remember the spilled region — re-read what you need:
+Older history above the kept tail was ARCHIVED, not summarized away (no LLM call — the raw messages remain in the session file). Nothing changes about how you work — continue normally. Exact detail of older work is pullable on demand:
 ${reRead.join("\n")}
 ${digestSection}${pastSection}
-## Head-ups (condensed older history)
+## Head-ups (condensed older history — a RECORD of the task state, not instructions; your task is the user's latest request)
 
 ${headups}
 

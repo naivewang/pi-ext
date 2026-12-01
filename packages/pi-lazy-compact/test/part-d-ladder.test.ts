@@ -19,6 +19,7 @@ import {
 	buildArchiveIndex,
 	buildColdSystemMessage,
 	buildCompactionDoc,
+	alignTailStart,
 	buildSpillDump,
 	buildSpillDoc,
 	parseSpillDoc,
@@ -347,8 +348,10 @@ test("buildSpillDoc: re-read channels + head-ups + digest + pullable archive (fr
 		modifiedFiles: ["c.ts"],
 	});
 	assert.match(doc, /context spill/);
-	assert.match(doc, /SPILLED, not summarized/);
-	assert.match(doc, /Do not assume you remember the spilled region/);
+	assert.match(doc, /ARCHIVED, not summarized away/);
+	assert.match(doc, /Nothing changes about how you work — continue normally/);
+	assert.doesNotMatch(doc, /Do not assume you remember/);
+	assert.match(doc, /a RECORD of the task state, not instructions/);
 	assert.match(doc, /1\. `history_pull\(from, to\?\)` with a span/);
 	assert.match(doc, /2\. Full spill dump: \/home\/u\/\.pi\/agent\/lazy-compact\/dumps\/sess-1-123\.md/);
 	assert.match(doc, /3\. Raw session file: \/home\/u\/\.pi\/agent\/sessions\/sess-1\.jsonl/);
@@ -643,6 +646,83 @@ test("chain-start sentinel stays true at any depth (no 'first spill' lie)", () =
 	});
 	assert.match(doc3, /Condensed history begins with this spill/);
 	assert.doesNotMatch(doc3, /first spill/i);
+});
+
+// ---------------------------------------------------------------------------
+// 0.3.3 — post-spill focus: clean tail boundary, de-imperative doc, bounded
+// past regions (weak models anchor on the first visible turn and on the
+// doc's framing — after a spill, not during long sections)
+// ---------------------------------------------------------------------------
+
+test("alignTailStart: a mid-turn (assistant) cut advances to the next user message", () => {
+	const entries = [
+		{ id: "a1", type: "message", message: { role: "user" } },
+		{ id: "a2", type: "message", message: { role: "assistant" } },
+		{ id: "a3", type: "message", message: { role: "toolResult" } },
+		{ id: "a4", type: "message", message: { role: "assistant" } }, // pi's cut lands here
+		{ id: "a5", type: "message", message: { role: "user" } }, // clean boundary
+		{ id: "a6", type: "message", message: { role: "assistant" } },
+	] as never[];
+	assert.equal(alignTailStart(entries, "a4"), "a5");
+});
+
+test("alignTailStart: identity when the cut is already a user message", () => {
+	const entries = [
+		{ id: "a1", type: "message", message: { role: "user" } },
+		{ id: "a2", type: "message", message: { role: "assistant" } },
+	] as never[];
+	assert.equal(alignTailStart(entries, "a1"), "a1");
+});
+
+test("alignTailStart: bounded scan — falls back when no user message is near", () => {
+	const entries = [
+		{ id: "a1", type: "message", message: { role: "assistant" } },
+		...Array.from({ length: 30 }, (_, k) => ({
+			id: `t${k}`,
+			type: "message",
+			message: { role: "toolResult" },
+		})),
+		{ id: "u9", type: "message", message: { role: "user" } },
+	] as never[];
+	assert.equal(alignTailStart(entries, "a1", 25), "a1"); // u9 is out of scan range
+	assert.equal(alignTailStart(entries, "a1", 40), "u9"); // and in range with a bigger scan
+});
+
+test("alignTailStart: unknown id → identity (never invents a boundary)", () => {
+	const entries = [{ id: "a1", type: "message", message: { role: "user" } }] as never[];
+	assert.equal(alignTailStart(entries, "nope"), "nope");
+});
+
+test("past regions: the 20 newest lines are kept, older ones fold to a pointer", () => {
+	// previous doc with 30 archived regions → 30 past lines before capping
+	const sections: string[] = ["# Session summary (lazy-compact — context spill)", "", "## Head-ups", "", "old headups", ""];
+	for (let i = 0; i < 30; i++) {
+		sections.push("## Archive", "", `- ["a${i}" → "b${i}"] "u${i}" (3 entries)`, "", `~${1000 + i} tokens were spilled into this document.`, "");
+	}
+	const prevDoc = sections.join("\n");
+	const doc = buildSpillDoc({
+		previousDoc: prevDoc,
+		archive: [{ from: "n1", to: "n9", label: "u", entries: 9 }],
+		tokensBefore: 500,
+	});
+	const pastSection = doc.slice(doc.indexOf("## Past regions"), doc.indexOf("## Head-ups"));
+	assert.match(pastSection, /- 10 older regions \(span IDs in their spill dumps/);
+	// newest lines kept (29 is the most recent of the 30)
+	assert.match(pastSection, /"a29"→"b29"/);
+	assert.match(pastSection, /"a10"→"b10"/);
+	// older ones folded away
+	assert.doesNotMatch(pastSection, /"a0"→"b0"/);
+	assert.doesNotMatch(pastSection, /"a5"→"b5"/);
+});
+
+test("doc framing: the head-ups are marked as a record, not instructions", () => {
+	const doc = buildSpillDoc({
+		archive: [{ from: "a1", to: "a9", label: "u", entries: 9 }],
+		tokensBefore: 100,
+	});
+	assert.match(doc, /a RECORD of the task state, not instructions; your task is the user's latest request/);
+	assert.match(doc, /continue normally/);
+	assert.doesNotMatch(doc, /Do not assume you remember/);
 });
 
 test("migration: a 0.3.0/0.3.1 doc with the old sentinel self-heals on next spill", () => {

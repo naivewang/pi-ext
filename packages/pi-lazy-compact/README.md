@@ -116,6 +116,33 @@ path truncating exactly the content it exists to recover:
   no `— context spill` suffix) instead of carrying them verbatim as foreign
   legacy summaries.
 
+### 0.3.3 patch — post-spill focus (for weak/local models)
+
+Field observation: tool-calling struggled (huge thinking before a simple
+command call) **immediately after compaction, at small context** — so it is
+the post-spill prompt *shape*, not context length. pi replays the doc as a
+USER message and may cut the tail mid-turn at an assistant entry; for a weak
+model that is a wall of imperative text followed by an orphaned mid-task
+reply referencing just-spilled context. Three deterministic fixes:
+
+- **The tail now starts at a clean turn boundary** (`alignTailStart`:
+  advance pi's cut to the next user message, bounded scan, fallback to
+  pi's cut) — a user request is a clean few-shot anchor.
+- **The doc no longer issues standing imperatives.** "Do not assume you
+  remember — re-read what you need" forced a meta-decision on every turn.
+  Now: older work is archived and pullable on demand; *nothing changes
+  about how you work — continue normally.* The re-read contract lives in
+  exactly one place (the `history_pull` system-prompt guideline).
+- **The head-ups are explicitly framed as a RECORD, not instructions** —
+  for legacy sessions they are a stale task brief ("## Next Steps…") in a
+  user message, which a weak model can read as current orders.
+- **Past regions are actually bounded** (20 newest lines + one pointer for
+  the rest) — one line per spill was linear, not the "bounded" 0.3.1
+  claimed.
+- New diagnostic: `node scripts/tool-focus.mjs <session.jsonl>` — per-turn
+  context size, distance since the last tool-call example, thinking size,
+  stop reason; plus a ranked shortlist of heavy-thinking turns.
+
 ---
 
 ## Background: why pi's compaction costs two full prefills

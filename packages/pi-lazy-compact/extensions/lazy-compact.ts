@@ -49,6 +49,7 @@ import type { TSchema } from "typebox";
 import {
 	MAX_PULL_CHARS,
 	PULL_TOOL_NAME,
+	alignTailStart,
 	buildArchiveIndex,
 	buildSpillDoc,
 	buildSpillDump,
@@ -213,8 +214,17 @@ export default function lazyCompact(pi: ExtensionAPI) {
 			const branch = ctx.sessionManager.getBranch();
 			const sessionId = ctx.sessionManager.getSessionId();
 			const sessionFile = ctx.sessionManager.getSessionFile();
+			// 0.3.3: clean turn boundary — if pi's cut landed mid-turn (at an
+			// assistant entry), advance to the next user message so the kept
+			// tail begins with a user request, not an orphaned assistant reply
+			// referencing just-spilled context. The extra entries are covered
+			// by the archive spans below (region is built from the adjusted cut).
+			const firstKept = alignTailStart(
+				entriesAsLike(branch),
+				preparation.firstKeptEntryId,
+			);
 			const archive = buildArchiveIndex(
-				entriesAsLike(summarizedRegion(branch, preparation.firstKeptEntryId)),
+				entriesAsLike(summarizedRegion(branch, firstKept)),
 			);
 			const { readFiles, modifiedFiles } = fileOpsToArrays(preparation.fileOps);
 
@@ -261,7 +271,7 @@ export default function lazyCompact(pi: ExtensionAPI) {
 			return {
 				compaction: {
 					summary,
-					firstKeptEntryId: preparation.firstKeptEntryId,
+					firstKeptEntryId: firstKept,
 					tokensBefore: preparation.tokensBefore,
 					details: {
 						readFiles,

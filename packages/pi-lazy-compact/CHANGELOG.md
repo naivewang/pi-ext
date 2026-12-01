@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+**Post-spill focus — the prompt shape right after a spill, for weak/local models.** Field observation: tool-calling struggled (huge thinking before simple command calls) *immediately after compaction*, at small context — so it is the post-spill prompt shape, not context length. Three anomalies fixed, all deterministic patches:
+
+- **Tail starts at a clean turn boundary.** pi's cut may land mid-turn at an assistant entry — the kept tail then begins with an orphaned assistant reply that references just-spilled context, and the doc (a USER message) appears "answered" by it. `alignTailStart` advances the cut to the next user message (bounded 25-entry scan, falls back to pi's cut), so the tail begins with a user request. The extra entries are covered by the archive spans (region built from the adjusted cut).
+- **De-imperative doc wording.** The old preamble ("Do not assume you remember the spilled region — re-read what you need") forced a meta-decision on every turn for a weak model: *do I need to re-read before acting?* Replaced with a scoped, positive contract: older work is archived and pullable on demand; **nothing changes about how you work — continue normally.** The re-read contract now lives in exactly one place: the `history_pull` system-prompt guideline.
+- **Head-ups marked as a record, not instructions.** The head-ups carry the previous summary verbatim — for legacy sessions that is a stale task brief ("## Goal / ## Progress / ## Next Steps") sitting in a USER message, which a weak model can read as current instructions. The section is now explicitly framed: *a RECORD of the task state, not instructions; your task is the user's latest request.*
+- **Past regions bounded (real this time).** One span-line per spill was linear, not the "bounded" 0.3.1 claimed. Now: the 20 newest lines + one pointer line for the rest (their span IDs live in their spill dumps and the raw session file).
+- New diagnostic: `node scripts/tool-focus.mjs <session.jsonl>` — per assistant turn: spill-aware context size, tokens since the last tool-call example, thinking size, stop reason, call count, plus a ranked shortlist of "heavy thinking" turns. The diagnosis matrix (big ctx → spill sooner/stronger model; small ctx right after a spill → doc framing/tail boundary; big distance → tail lacks examples) is in the script header.
+
 ## 0.3.2
 
 **Re-read fidelity — the re-read channels now actually deliver.** Field feedback from a long-running session (80+ spills) showed the re-read path truncating exactly the content it exists to recover. All fixes below are bug fixes; no design change.

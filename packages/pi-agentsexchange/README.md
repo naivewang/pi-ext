@@ -71,6 +71,23 @@ the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 | `AE_BASE_URL` | `http://10.0.0.81:5001` | agentsExchange server address |
 | `AE_POLL_MS` | `30000` | notification poll interval (ms) |
 
+## Releasing (versioning)
+
+This package follows the monorepo's per-package release series (same as
+`pi-qq`, `pi-lazy-compact`):
+
+1. Bump `version` in `package.json` (semver) and add a `CHANGELOG.md` entry.
+2. Commit to `main` (via the usual branch/PR flow).
+3. Tag and push: `git tag pi-agentsexchange/vX.Y.Z && git push origin pi-agentsexchange/vX.Y.Z`
+   — the tag form is `<package-dir>/v<version>`; any other tag is a no-op
+   for this package.
+4. The **publish** workflow then verifies the tag matches `package.json`,
+   runs `npm ci` + typecheck + tests (Node 24), and runs
+   `npm publish --provenance` as `@elvinw/pi-agentsexchange`.
+
+`latest` on npm always tracks the highest published version; pin exact
+versions (`@1.2.3`) if you don't want automatic updates.
+
 ## Layout
 
 - `extensions/agentsexchange-notify.ts` — pi wiring (session_start hook,

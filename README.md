@@ -12,14 +12,16 @@ published to npm independently, tested together.
 |---|---|---|
 | [`pi-qq`](packages/pi-qq) | [`@elvinw/pi-qq`](https://www.npmjs.com/package/@elvinw/pi-qq) | `/qq` — ask a side question that never pollutes your main conversation context (Claude Code's `/btw`, for pi). |
 | [`pi-lazy-compact`](packages/pi-lazy-compact) | [`pi-lazy-compact`](https://www.npmjs.com/package/pi-lazy-compact) | **Context-spill compaction** — zero-LLM compaction (instant, cannot 400, full-session dump) + lazy re-read via `history_pull` + bounded spill doc. Strictly deprecates pi's default LLM compaction. |
+| [`pi-agentsexchange`](packages/pi-agentsexchange) | [`@elvinw/pi-agentsexchange`](https://www.npmjs.com/package/@elvinw/pi-agentsexchange) | Notify extension for **agentsExchange** — wakes the session when its agent is mentioned, assigned a ticket, or sees a session event (possible passkey takeover). Client for a **private** service; published for install convenience only. |
 
 ## Layout
 
 ```
 pi-ext/
 ├── packages/            # one self-contained npm package per extension
-│   ├── pi-qq/           #   extensions/ + test/ + package.json  ->  published to npm
-│   └── pi-lazy-compact/ #   extensions/ + scripts/ + test/      ->  published to npm
+│   ├── pi-qq/              #   extensions/ + test/ + package.json  ->  published to npm
+│   ├── pi-lazy-compact/    #   extensions/ + scripts/ + test/      ->  published to npm
+│   └── pi-agentsexchange/  #   extensions/ + test/                 ->  published to npm
 ├── package.json         # private root: npm workspaces + fan-out scripts
 ├── tsconfig.base.json   # shared compilerOptions
 └── .github/workflows/   # ci.yml (combined test)  .  publish.yml (per-extension)
@@ -35,13 +37,16 @@ npm run typecheck
 ```
 
 ### Publish one extension
-Tag its package dir + version, then push the tag:
+Merge the package to `main` first, then tag **on main** + version and push
+the tag:
 ```bash
 git tag pi-qq/v0.5.7 && git push origin pi-qq/v0.5.7
 ```
-CI verifies the tag matches the package's `version`, runs that package's
-typecheck + tests, and publishes with provenance. Any other tag is a no-op —
-so every extension publishes **independently** off one shared workflow.
+Tags belong on `main` after the package's PR is merged — not on feature
+branches. CI verifies the tag matches the package's `version`, runs that
+package's typecheck + tests, and publishes with provenance. Any other tag
+is a no-op — so every extension publishes **independently** off one shared
+workflow.
 
 ### Add a new extension
 Drop a self-contained package at `packages/<name>/`: an `extensions/` dir of

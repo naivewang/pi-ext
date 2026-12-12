@@ -51,7 +51,7 @@ mentioned, assigned a ticket, or when the account sees a session event
 ## Install
 
 ```bash
-pi install npm:pi-agentsexchange
+pi install npm:@elvinw/pi-agentsexchange
 ```
 
 Or from a checkout of this monorepo:

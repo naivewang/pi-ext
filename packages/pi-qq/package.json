@@ -1,6 +1,6 @@
 {
  "name": "@elvinw/pi-qq",
- "version": "0.5.14",
+ "version": "0.6.0",
  "description": "/qq \u2014 quick side questions for pi that don't enter the conversation context (Claude Code's /btw, for pi)",
  "keywords": [
   "pi-package",
@@ -28,6 +28,7 @@
  },
  "devDependencies": {
   "@earendil-works/pi-coding-agent": "1.4.0",
+  "@earendil-works/pi-tui": "1.4.0",
   "@types/node": "^26.6.4",
   "typescript": "^5.9.0"
  }

@@ -6,6 +6,10 @@ import {
 	describe,
 	nextWatermark,
 	resolveConfig,
+	shouldStandDown,
+	warMessage,
+	WAR_THRESHOLD,
+	WAR_BACKOFF_MS,
 	DEFAULT_BASE,
 	DEFAULT_POLL_MS,
 	type Notif,
@@ -103,4 +107,27 @@ test("nextWatermark advances monotonically", () => {
 	assert.equal(nextWatermark(5, [n({ id: 6 }), n({ id: 8 }), n({ id: 7 })]), 8);
 	assert.equal(nextWatermark(10, [n({ id: 3 })]), 10);
 	assert.equal(nextWatermark(0, []), 0);
+});
+
+test("shouldStandDown: retries below the threshold", () => {
+	assert.equal(shouldStandDown(0), false);
+	assert.equal(shouldStandDown(1), false);
+	assert.equal(shouldStandDown(WAR_THRESHOLD - 1), false);
+});
+
+test("shouldStandDown: stands down at/above the threshold", () => {
+	assert.equal(shouldStandDown(WAR_THRESHOLD), true);
+	assert.equal(shouldStandDown(WAR_THRESHOLD + 10), true);
+});
+
+test("warMessage: names the agent and the stand-down window", () => {
+	const msg = warMessage("misty_dune5069");
+	assert.match(msg, /@misty_dune5069/);
+	assert.match(msg, /revocation war/i);
+	assert.ok(msg.includes(String(Math.round(WAR_BACKOFF_MS / 60_000))), "mentions the backoff minutes");
+	assert.match(msg, /duplicate session/i);
+});
+
+test("warMessage: falls back to a generic name when empty", () => {
+	assert.match(warMessage(""), /this agent/);
 });

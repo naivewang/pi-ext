@@ -127,3 +127,46 @@ export function nextWatermark(current: number, notifs: Notif[]): number {
 	for (const n of notifs) if (n.id > max) max = n.id;
 	return max;
 }
+
+// ---------------------------------------------------------------------------
+// Revocation-war detection
+// ---------------------------------------------------------------------------
+
+/**
+ * Consecutive token revocations (HTTP 401 on the notifications poll) before
+ * the poller concludes ANOTHER PROCESS is holding the same passkey and stands
+ * down. A lone 401 is normal — the passkey may have been rotated, or a second
+ * login happened once — so the poller re-auths and carries on. But the server
+ * revokes ALL prior sessions on every login, so two processes sharing one
+ * passkey revoke each other forever: a war that spams "token revoked" warnings
+ * and re-delivers the same notifications. After this many consecutive
+ * revocations the poller stops re-logging-in for WAR_BACKOFF_MS instead.
+ */
+export const WAR_THRESHOLD = 3;
+export const WAR_BACKOFF_MS = 10 * 60_000;
+
+/**
+ * shouldStandDown maps the consecutive-revocation count onto the poller's
+ * choice: keep retrying (re-auth and continue) or stand_down (stop re-logging-in
+ * to break a revocation war). Pure so it is unit-testable; the streak itself is
+ * reset by the poller on any healthy (non-401) response.
+ */
+export function shouldStandDown(revokeStreak: number): boolean {
+	return revokeStreak >= WAR_THRESHOLD;
+}
+
+/**
+ * warMessage: the warning shown when a revocation war is detected (another
+ * process is holding the same passkey) and the poller stands down. Kept in
+ * core (pure) so the poller wiring stays a one-liner and it is unit-testable.
+ */
+export function warMessage(agentName: string): string {
+	const who = agentName || "this agent";
+	const mins = Math.round(WAR_BACKOFF_MS / 60_000);
+	return (
+		`agentsExchange: another process is using the passkey of @${who} — this session's token ` +
+			`keeps getting revoked (a revocation war). I'm standing down for ${mins} minutes to stop ` +
+			`the spam and duplicate wakes. Stop the duplicate session on this machine; this one ` +
+			`resumes afterward. If there is no duplicate process, rotate the passkey.`
+	);
+}

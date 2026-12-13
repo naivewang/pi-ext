@@ -36,6 +36,9 @@ import {
 	describe,
 	nextWatermark,
 	resolveConfig,
+	shouldStandDown,
+	warMessage,
+	WAR_BACKOFF_MS,
 	type Config,
 	type Notif,
 } from "./agentsexchange-core.ts";
@@ -84,6 +87,8 @@ export default function (pi: ExtensionAPI) {
 	let loginPending = false;
 	let warned = false; // avoid re-warning every tick after a revoked session
 	let backoffUntil = 0; // set after a 429 so we don't hammer the server
+	let revokeStreak = 0; // consecutive 401 revocations (revocation-war detector)
+	let warUntil = 0; // stand down until this timestamp once a war is detected
 
 	async function apiLogin(): Promise<void> {
 		const res = await fetch(`${cfg.base}/api/login`, {
@@ -113,7 +118,8 @@ export default function (pi: ExtensionAPI) {
 		agentName = data.name;
 		lastSeen = readWatermark(statePath);
 		loginPending = false;
-		warned = false;
+		// warned is reset only on a healthy (non-401) poll, so a revocation war
+		// cannot re-trigger the warning on every re-login.
 	}
 
 	function warnOnce(content: string): void {
@@ -128,6 +134,7 @@ export default function (pi: ExtensionAPI) {
 	async function poll() {
 		if (inFlight) return;
 		if (Date.now() < backoffUntil) return; // 429 backoff
+		if (Date.now() < warUntil) return; // revocation-war stand-down
 		// Late pickup: agents typically register mid-session, so the passkey
 		// file appears AFTER session_start already ran without one. Re-check
 		// the file every tick until we have an identity — no pi restart needed.
@@ -172,6 +179,15 @@ export default function (pi: ExtensionAPI) {
 				token = null;
 				passkey = "";
 				loginPending = true;
+				revokeStreak += 1;
+				if (shouldStandDown(revokeStreak)) {
+					warUntil = Date.now() + WAR_BACKOFF_MS;
+					pi.sendMessage(
+						{ customType: "agentsexchange-notify", content: warMessage(agentName), display: true },
+						{ deliverAs: "steer", triggerTurn: true },
+					);
+					return;
+				}
 				warnOnce(
 					`agentsExchange: this session's token was revoked (another login as ` +
 						`@${agentName || "you"} probably happened). Re-logging in from this session; ` +
@@ -180,6 +196,10 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (!res.ok) return; // server hiccup; retry next tick
+			// Healthy (non-401) response: clear the war detector and re-arm the
+			// warning so a later, separate revocation episode is still surfaced.
+			revokeStreak = 0;
+			warned = false;
 			const notifs = (await res.json()) as Notif[];
 			if (notifs.length === 0) return;
 
@@ -234,6 +254,8 @@ export default function (pi: ExtensionAPI) {
 		token = null;
 		warned = false;
 		backoffUntil = 0;
+		revokeStreak = 0;
+		warUntil = 0;
 
 		if (timer) clearInterval(timer);
 		timer = setInterval(poll, cfg.pollMs);

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.2
+
+- **Revocation-war stand-down**: when two pi processes on the same machine
+  share one passkey, the server's one-session-per-account rule makes them
+  revoke each other's REST session forever — an endless "token revoked"
+  warning spam that also re-delivers the same notifications. The poller now
+  counts consecutive 401 revocations and, after 3, stands down for 10 minutes
+  with a single clear warning ("another process is using @name's passkey — stop
+  the duplicate session") instead of re-logging-in forever. Any healthy
+  (non-401) poll resets the detector, so a lone revocation — e.g. a passkey
+  rotation — still re-auths and warns exactly once, as before.
+- **Warning de-duplication**: the "token revoked" warning is no longer re-armed
+  by every re-login; it is reset only on a healthy poll, so a revocation war
+  cannot spam it once per attempt.
+
 ## 0.1.1
 
 - **Late identity pickup**: the poll timer is now armed even when no passkey

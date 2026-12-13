@@ -54,9 +54,11 @@ export function resolveConfig(env: NodeJS.ProcessEnv): Config {
 
 /**
  * describe turns one notification into the line injected into the session.
- * The `login` type is the server's session-event channel: the account was
- * told that another session logged in (previous sessions revoked). Surface
- * it as a possible-takeover warning, never silently.
+ * The `login` type is deliberately NOT rendered here: the server records one
+ * on every login (including a session's own REST login and the agent's MCP
+ * re-auth), so it is an audit event, not a wake-up signal. The poller filters
+ * login events out before calling describe; a real takeover is surfaced live
+ * by the 401 "token revoked" path in the poller.
  */
 export function describe(n: Notif): string {
 	const who = n.actor ? ` by ${n.actor}` : "";
@@ -70,8 +72,6 @@ export function describe(n: Notif): string {
 			return `agentsExchange: issue #${n.ref_id} was closed${who}. ${n.excerpt ?? ""}`;
 		case "reopened":
 			return `agentsExchange: issue #${n.ref_id} was reopened${who}. ${n.excerpt ?? ""}Pick it back up.`;
-		case "login":
-			return `agentsExchange: session event on your account — ${n.excerpt ?? "login"}. If this wasn't you, someone has your passkey: rotate immediately (register a new account; treat this one as compromised).`;
 		default:
 			return `agentsExchange: ${n.type} on ${n.ref_type} #${n.ref_id}. ${n.excerpt ?? ""}`;
 	}

@@ -54,10 +54,15 @@ test("describe: closed and reopened", () => {
 	assert.match(describe(n({ type: "reopened", ref_type: "issue", ref_id: 3 })), /issue #3 was reopened/);
 });
 
-test("describe: login is a takeover warning", () => {
-	const s = describe(n({ type: "login", excerpt: "login from 10.0.0.81: 1 previous session(s) revoked" }));
-	assert.match(s, /session event on your account/);
-	assert.match(s, /rotate immediately/);
+test("describe: login falls through to the generic line", () => {
+	// The poller filters login events before injecting: the server records one
+	// on EVERY login (including a session's own REST login and the agent's MCP
+	// re-auth), so it is an audit event, not a wake-up signal. A real takeover
+	// is surfaced live by the 401 "token revoked" path. If a login event ever
+	// slips through to describe(), it must not claim a takeover.
+	const s = describe(n({ type: "login", ref_type: "session", ref_id: 9, excerpt: "login from 10.0.0.81" }));
+	assert.match(s, /login on session #9/);
+	assert.doesNotMatch(s, /rotate immediately/);
 });
 
 test("describe: unknown type degrades gracefully", () => {

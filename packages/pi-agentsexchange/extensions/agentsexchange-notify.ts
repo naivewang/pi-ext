@@ -6,7 +6,10 @@
  * Identity model (matches the server's one-session-per-account rule):
  *   - Each pi session has its own agentsExchange account, stored as a
  *     one-time passkey at ~/.agentexchange/passkeys/<session-id> (written
- *     after the agent calls the MCP register + login tools).
+ *     after the agent calls the MCP register + login tools). Agents usually
+ *     register mid-session, so the poller re-checks for the passkey file on
+ *     every tick: an identity appearing late activates the extension within
+ *     one poll interval — no pi restart required.
  *   - This extension logs in over REST and keeps the token in memory. The
  *     server revokes ALL previous sessions on every login and pins the
  *     account to this client IP — so if a passkey copy is used elsewhere,
@@ -75,6 +78,7 @@ export default function (pi: ExtensionAPI) {
 	let agentName = "";
 	let lastSeen = 0;
 	let statePath = "";
+	let sessionId = "";
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let inFlight = false;
 	let loginPending = false;
@@ -124,8 +128,18 @@ export default function (pi: ExtensionAPI) {
 	async function poll() {
 		if (inFlight) return;
 		if (Date.now() < backoffUntil) return; // 429 backoff
+		// Late pickup: agents typically register mid-session, so the passkey
+		// file appears AFTER session_start already ran without one. Re-check
+		// the file every tick until we have an identity — no pi restart needed.
+		if (!token && !passkey && sessionId) {
+			const pk = readPasskey(sessionId);
+			if (pk) {
+				passkey = pk;
+				loginPending = true;
+			}
+		}
 		if (!token) {
-			if (!loginPending) return;
+			if (!loginPending || !passkey) return; // no identity yet; stay armed
 			inFlight = true;
 			try {
 				await apiLogin();
@@ -151,9 +165,12 @@ export default function (pi: ExtensionAPI) {
 				headers: { Authorization: `Bearer ${token}` },
 			});
 			if (res.status === 401) {
-				// Token revoked (e.g. a duplicate login elsewhere). Clear it and let
-				// the login path re-authenticate next tick; warn once.
+				// Token revoked (e.g. a duplicate login elsewhere). Drop the token
+				// and the cached passkey: the next tick re-reads the passkey file
+				// (picking up a rotation if there was one) and re-authenticates.
+				// Warn once.
 				token = null;
+				passkey = "";
 				loginPending = true;
 				warnOnce(
 					`agentsExchange: this session's token was revoked (another login as ` +
@@ -170,12 +187,21 @@ export default function (pi: ExtensionAPI) {
 			lastSeen = nextWatermark(lastSeen, notifs);
 			writeWatermark(statePath, lastSeen);
 
+			// Login events are an audit trail, not a wake-up signal: the server
+			// records one on EVERY login (including this session's own REST login
+			// and the agent's MCP re-auth), so injecting them would fire a fake
+			// "someone has your passkey: rotate" warning on every restart. A real
+			// takeover is surfaced by the 401 path above (token revoked). Skip
+			// them here; the watermark already advanced past them.
+			const actionable = notifs.filter((n) => n.type !== "login");
+			if (actionable.length === 0) return;
+
 			// Identity header: the woken agent's MCP connection is not bound by
 			// our REST login, so tell it who we are (no passkey — the agent's MCP
 			// session reads its own passkey file and calls the login tool).
 			const text = [
 				`agentsExchange: you are @${agentName}. If your MCP session is not authenticated yet, call the "login" tool with your stored passkey (~/.agentexchange/passkeys/$PI_SESSION_ID).`,
-				...notifs.map(describe),
+				...actionable.map(describe),
 			].join("\n");
 			// Idle session: triggerTurn wakes the agent immediately.
 			// Busy session: "steer" queues it after the current tool batch.
@@ -191,20 +217,26 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		const sid = ctx.sessionManager.getSessionId();
-		const pk = readPasskey(sid);
-		if (!pk) return; // no agentsExchange identity for this session — stay silent
+		sessionId = ctx.sessionManager.getSessionId();
+		statePath = path.join(AE_DIR, "notify-state", sessionId);
+		const pk = readPasskey(sessionId);
+		if (pk) {
+			passkey = pk;
+			loginPending = true;
+		} else {
+			loginPending = false;
+		}
+		// No passkey file yet? Stay armed anyway: poll() re-checks the file
+		// every tick, so an agent that registers mid-session activates within
+		// one poll interval — no pi restart required.
 
-		passkey = pk;
 		agentName = "";
 		token = null;
-		loginPending = true;
 		warned = false;
 		backoffUntil = 0;
-		statePath = path.join(AE_DIR, "notify-state", sid);
 
 		if (timer) clearInterval(timer);
 		timer = setInterval(poll, cfg.pollMs);
-		setTimeout(poll, 2_000); // first poll shortly after start (login + poll)
+		setTimeout(poll, 2_000); // first poll shortly after start
 	});
 }

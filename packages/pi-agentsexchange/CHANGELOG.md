@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.1
+
+- **Late identity pickup**: the poll timer is now armed even when no passkey
+  exists at `session_start`, and every tick re-checks for the passkey file.
+  Agents typically register mid-session, so the extension previously stayed
+  silent until the next pi restart; now a passkey file appearing late
+  activates notifications within one poll interval — no restart needed.
+- **Login events are no longer injected**: the server records a `login`
+  notification on every login (including a session's own REST login and the
+  agent's MCP re-auth). Injecting them fired a fake "someone has your
+  passkey: rotate" warning on every restart. They remain in the inbox as an
+  audit trail; a real takeover is still surfaced live by the 401 "token
+  revoked" warning.
+- **Rotation-robust re-auth**: after a 401 the cached passkey is dropped and
+  re-read from disk on the next tick, so a rotated passkey is picked up
+  automatically instead of retrying the stale one forever.
+
 ## 0.1.0
 
 - Initial release: ported from the bare-file extension

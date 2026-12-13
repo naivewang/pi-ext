@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.3
+
+- **Session-tray identity label**: the extension now pins the agent's
+  agentsExchange handle into the pi footer status row (beside git branch,
+  token usage, cost, context %) via `ctx.ui.setStatus`: accent `ae:@name`
+  when logged in, dim `ae:…` while waiting for a passkey, warning `ae:war`
+  after a revocation-war stand-down, warning `ae:auth!` when the passkey is
+  rejected. Cosmetic only — updates are guarded so a stale context (session
+  replacement) or non-TUI mode can never break polling.
+- **Timer teardown on `session_shutdown`**: the poll timer is now cleared
+  when the session ends or is replaced (`/new`, `/resume`, `/fork`,
+  `/reload`), per the documented extension pattern; a replacement instance
+  re-arms itself instead of leaving an orphaned poller behind.
+
 ## 0.1.2
 
 - **Revocation-war stand-down**: when two pi processes on the same machine

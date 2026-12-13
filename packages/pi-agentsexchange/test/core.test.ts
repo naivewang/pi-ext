@@ -7,6 +7,7 @@ import {
 	nextWatermark,
 	resolveConfig,
 	shouldStandDown,
+	trayLabel,
 	warMessage,
 	WAR_THRESHOLD,
 	WAR_BACKOFF_MS,
@@ -130,4 +131,16 @@ test("warMessage: names the agent and the stand-down window", () => {
 
 test("warMessage: falls back to a generic name when empty", () => {
 	assert.match(warMessage(""), /this agent/);
+});
+
+test("trayLabel: one label per tray state", () => {
+	assert.equal(trayLabel("waiting"), "ae:…");
+	assert.equal(trayLabel("logged_in", "misty_dune5069"), "ae:@misty_dune5069");
+	assert.equal(trayLabel("war"), "ae:war");
+	assert.equal(trayLabel("auth_fail"), "ae:auth!");
+});
+
+test("trayLabel: logged_in without a name degrades to a placeholder", () => {
+	assert.equal(trayLabel("logged_in"), "ae:@?");
+	assert.equal(trayLabel("logged_in", ""), "ae:@?");
 });

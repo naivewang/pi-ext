@@ -29,7 +29,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import {
 	classifyLoginFailure,
@@ -37,13 +37,26 @@ import {
 	nextWatermark,
 	resolveConfig,
 	shouldStandDown,
+	trayLabel,
 	warMessage,
 	WAR_BACKOFF_MS,
 	type Config,
 	type Notif,
+	type TrayState,
 } from "./agentsexchange-core.ts";
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
+
+/** Footer status key for this extension's session-tray label. */
+const TRAY_KEY = "agentsexchange";
+
+/** Theme color per tray state. */
+const TRAY_COLORS: Record<TrayState, "dim" | "accent" | "warning"> = {
+	waiting: "dim",
+	logged_in: "accent",
+	war: "warning",
+	auth_fail: "warning",
+};
 
 function readPasskey(sessionId: string): string | null {
 	try {
@@ -89,6 +102,23 @@ export default function (pi: ExtensionAPI) {
 	let backoffUntil = 0; // set after a 429 so we don't hammer the server
 	let revokeStreak = 0; // consecutive 401 revocations (revocation-war detector)
 	let warUntil = 0; // stand down until this timestamp once a war is detected
+	let uiCtx: ExtensionContext | null = null; // session ctx, captured for tray labels
+
+	// Session-tray label: pin the agent's agentsExchange identity into the
+	// footer status row (beside token usage / cost / context %). Cosmetic
+	// only: a stale context after session replacement, or a non-TUI mode,
+	// must never break polling.
+	function setTray(state: TrayState): void {
+		try {
+			if (!uiCtx) return;
+			uiCtx.ui.setStatus(
+				TRAY_KEY,
+				uiCtx.ui.theme.fg(TRAY_COLORS[state], trayLabel(state, agentName)),
+			);
+		} catch {
+			/* cosmetic; ignore stale-ctx / non-TUI errors */
+		}
+	}
 
 	async function apiLogin(): Promise<void> {
 		const res = await fetch(`${cfg.base}/api/login`, {
@@ -120,6 +150,7 @@ export default function (pi: ExtensionAPI) {
 		loginPending = false;
 		// warned is reset only on a healthy (non-401) poll, so a revocation war
 		// cannot re-trigger the warning on every re-login.
+		setTray("logged_in");
 	}
 
 	function warnOnce(content: string): void {
@@ -152,6 +183,7 @@ export default function (pi: ExtensionAPI) {
 				await apiLogin();
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
+				if (msg.startsWith("auth:")) setTray("auth_fail");
 				if (msg.startsWith("auth:") && !warned) {
 					warnOnce(
 						`agentsExchange: login rejected (${msg.slice(5)}). Your passkey may have been used ` +
@@ -186,6 +218,7 @@ export default function (pi: ExtensionAPI) {
 						{ customType: "agentsexchange-notify", content: warMessage(agentName), display: true },
 						{ deliverAs: "steer", triggerTurn: true },
 					);
+					setTray("war");
 					return;
 				}
 				warnOnce(
@@ -237,6 +270,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
 		statePath = path.join(AE_DIR, "notify-state", sessionId);
 		const pk = readPasskey(sessionId);
@@ -256,9 +290,19 @@ export default function (pi: ExtensionAPI) {
 		backoffUntil = 0;
 		revokeStreak = 0;
 		warUntil = 0;
+		setTray("waiting");
 
 		if (timer) clearInterval(timer);
 		timer = setInterval(poll, cfg.pollMs);
 		setTimeout(poll, 2_000); // first poll shortly after start
+	});
+
+	// Idempotent teardown of session-scoped resources (the documented pattern):
+	// on /new, /resume, /fork, /reload and quit a replacement instance re-arms
+	// via session_start; without this the old poller would linger on a stale ctx.
+	pi.on("session_shutdown", async () => {
+		if (timer) clearInterval(timer);
+		timer = null;
+		uiCtx = null;
 	});
 }

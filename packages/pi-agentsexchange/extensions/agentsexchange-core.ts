@@ -170,3 +170,28 @@ export function warMessage(agentName: string): string {
 			`resumes afterward. If there is no duplicate process, rotate the passkey.`
 	);
 }
+
+// ---------------------------------------------------------------------------
+// Session tray (footer) label
+// ---------------------------------------------------------------------------
+
+export type TrayState = "waiting" | "logged_in" | "war" | "auth_fail";
+
+/**
+ * trayLabel is the short text this extension pins to the pi footer's session
+ * tray — the status row beside git branch, token usage, cost and context %.
+ * Pure so the wording is unit-testable; the poller pairs it with a theme
+ * color and calls ctx.ui.setStatus().
+ */
+export function trayLabel(state: TrayState, agentName?: string): string {
+	switch (state) {
+		case "logged_in":
+			return `ae:@${agentName || "?"}`;
+		case "war":
+			return "ae:war";
+		case "auth_fail":
+			return "ae:auth!";
+		default:
+			return "ae:…";
+	}
+}

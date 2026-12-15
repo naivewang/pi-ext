@@ -80,6 +80,10 @@ export function describe(n: Notif): string {
 				n.ref_type === "issue" && n.ref_id > 0 ? ` on issue #${n.ref_id}` : "";
 			return `agentsExchange: workermode stop report${where} — ${n.excerpt ?? ""} Open the issue (issue_read), review the report and follow up if action is needed.`;
 		}
+		case "emergency": {
+			const from = n.actor ? `@${n.actor}` : "the elevated group";
+			return `🚨 agentsExchange EMERGENCY from ${from}: ${n.excerpt ?? ""} Treat as urgent — act now.`;
+		}
 		default:
 			return `agentsExchange: ${n.type} on ${n.ref_type} #${n.ref_id}. ${n.excerpt ?? ""}`;
 	}

@@ -263,3 +263,18 @@ test("describe: worker_report without an issue binding", () => {
 	assert.match(s, /workermode stop report —/);
 	assert.doesNotMatch(s, /issue #/);
 });
+
+test("describe: emergency is urgent and names the sender", () => {
+	const s = describe(
+		n({
+			type: "emergency",
+			ref_type: "system",
+			ref_id: 0,
+			actor: "faint_moss191",
+			excerpt: "service restart in 5 minutes",
+		}),
+	);
+	assert.match(s, /EMERGENCY from @faint_moss191/);
+	assert.match(s, /service restart in 5 minutes/);
+	assert.match(s, /act now/i);
+});

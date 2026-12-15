@@ -38,6 +38,7 @@ import {
 	isSweepable,
 	nextWatermark,
 	parseWorkerConfig,
+	parseWorkerArgs,
 	parseWorkerMarker,
 	resolveConfig,
 	shouldStandDown,
@@ -211,7 +212,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function armWorker(source: "env" | "tool"): boolean {
+	function armWorker(source: "env" | "tool" | "command"): boolean {
 		if (!sessionId || !workerCfg.reporter) return false;
 		const now = new Date().toISOString();
 		const prev = readWorkerMarker();
@@ -240,6 +241,62 @@ export default function (pi: ExtensionAPI) {
 			/* best effort */
 		}
 		workerArmed = false;
+	}
+
+	/** Shared arm/disarm logic for the workermode tool and /workermode. */
+	function applyWorker(
+		p: { reporter?: string; issue?: number; task?: string; off?: boolean },
+		source: "tool" | "command",
+	): string {
+		if (p.off === true) {
+			disarmWorker();
+			workerCfg = { ...workerCfg, enabled: false, problem: null };
+			return "workermode disarmed for this session (marker removed; no stop report will be sent).";
+		}
+		const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
+		if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
+		if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
+			workerCfg = { ...workerCfg, issueId: p.issue };
+		}
+		if (typeof p.task === "string" && p.task.trim()) {
+			workerCfg = { ...workerCfg, task: p.task.trim() };
+		}
+		if (!workerCfg.enabled || !workerCfg.reporter) {
+			return (
+				"workermode is not armed: pass a reporter handle (/workermode @reporter, or AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
+				`Current config: ${JSON.stringify({
+					reporter: workerCfg.reporter || null,
+					issue: workerCfg.issueId,
+					task: workerCfg.task || null,
+					failsafe: workerCfg.failsafe,
+				})}.`
+			);
+		}
+		if (!armWorker(source)) {
+			return "workermode config accepted but the marker file could not be written (check ~/.agentexchange/workers).";
+		}
+		const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+		return (
+			`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
+			`with the final message when there is one, otherwise a silent-stop failsafe. ` +
+			`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`
+		);
+	}
+
+	/** Status line for a bare /workermode. */
+	function workerStatusText(): string {
+		if (workerArmed && workerCfg.reporter) {
+			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+			const task = workerCfg.task ? ` — task: ${workerCfg.task}` : "";
+			return (
+				`workermode: ARMED for @${workerCfg.reporter}${where}${task}. On session stop the reporter is informed ` +
+				`(final message, or a silent-stop failsafe). /workermode off to disarm.`
+			);
+		}
+		return (
+			"workermode: off. Arm with /workermode @reporter [#issue] [task...], or AE_WORKER_MODE=1 + AE_WORKER_REPORTER for headless runs. " +
+			"The agent can also arm it via the workermode tool."
+		);
 	}
 
 	/** Keep the marker's worker handle fresh so a sweep can name the dead worker. */
@@ -396,42 +453,30 @@ export default function (pi: ExtensionAPI) {
 		parameters: workermodeParams,
 		execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
 			const p = (params ?? {}) as { reporter?: string; issue?: number; task?: string; off?: boolean };
-			const done = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-			if (p.off === true) {
-				disarmWorker();
-				workerCfg = { ...workerCfg, enabled: false, problem: null };
-				return done("workermode disarmed for this session (marker removed; no stop report will be sent).");
+			return {
+				content: [{ type: "text" as const, text: applyWorker(p, "tool") }],
+				details: {},
+			};
+		},
+	});
+
+	// /workermode — the user-facing toggle. The agent-armed tool above stays
+	// for autonomous arming; env arming stays for headless runs (no user).
+	pi.registerCommand("workermode", {
+		description:
+			"Toggle workermode for this session: /workermode [@reporter] [#issue] [task...] arms, /workermode off disarms, /workermode shows status.",
+		handler: async (args, ctx) => {
+			const raw = typeof args === "string" ? args : "";
+			const p = parseWorkerArgs(raw);
+			const text =
+				p.off || p.reporter || p.issue !== undefined || p.task
+					? applyWorker(p, "command")
+					: workerStatusText();
+			try {
+				ctx.ui.notify(text, "info");
+			} catch {
+				/* non-TUI mode: nothing to display */
 			}
-			const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
-			if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
-			if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
-				workerCfg = { ...workerCfg, issueId: p.issue };
-			}
-			if (typeof p.task === "string" && p.task.trim()) {
-				workerCfg = { ...workerCfg, task: p.task.trim() };
-			}
-			if (!workerCfg.enabled || !workerCfg.reporter) {
-				return done(
-					"workermode is not armed: pass a reporter handle (or set AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
-						`Current config: ${JSON.stringify({
-							reporter: workerCfg.reporter || null,
-							issue: workerCfg.issueId,
-							task: workerCfg.task || null,
-							failsafe: workerCfg.failsafe,
-						})}.`,
-				);
-			}
-			if (!armWorker("tool")) {
-				return done(
-					"workermode config accepted but the marker file could not be written (check ~/.agentexchange/workers).",
-				);
-			}
-			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
-			return done(
-				`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
-					`with the final message when there is one, otherwise a silent-stop failsafe. ` +
-					`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`,
-			);
 		},
 	});
 

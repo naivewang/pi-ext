@@ -285,7 +285,7 @@ export interface WorkerMarker {
 	hostname: string;
 	startedAt: string;
 	updatedAt: string;
-	source: "env" | "tool";
+	source: "env" | "tool" | "command";
 }
 
 export function workerMarkerPath(aeDir: string, sessionId: string): string {
@@ -318,8 +318,54 @@ export function parseWorkerMarker(raw: string): WorkerMarker | null {
 		hostname: m.hostname,
 		startedAt: typeof m.startedAt === "string" ? m.startedAt : "",
 		updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : "",
-		source: m.source === "tool" ? "tool" : "env",
+		source: m.source === "command" ? "command" : m.source === "tool" ? "tool" : "env",
 	};
+}
+
+/** Parsed arguments of the /workermode slash command. */
+export interface WorkerArgs {
+	off?: boolean;
+	reporter?: string;
+	issue?: number;
+	task?: string;
+}
+
+/**
+ * parseWorkerArgs parses the /workermode argument string:
+ *   ""                        → {} (caller shows status)
+ *   "off"                     → { off: true }
+ *   "@elvinw"                 → { reporter: "elvinw" }
+ *   "on @elvinw #32 fix it"   → { reporter: "elvinw", issue: 32, task: "fix it" }
+ * A leading on/arm/true is skipped; the reporter must carry "@" (a bare word
+ * is task text); the first "#N" binds an issue; everything from the first
+ * non-token on is the task.
+ */
+export function parseWorkerArgs(raw: string): WorkerArgs {
+	const out: WorkerArgs = {};
+	const toks = raw.trim().split(/\s+/).filter(Boolean);
+	let i = 0;
+	if (i < toks.length && /^(on|arm|true)$/i.test(toks[i])) i++;
+	if (i < toks.length && /^off$/i.test(toks[i])) {
+		out.off = true;
+		return out;
+	}
+	for (; i < toks.length; i++) {
+		const t = toks[i];
+		if (/^#\d+$/.test(t)) {
+			if (out.issue === undefined) {
+				out.issue = Number(t.slice(1));
+				continue;
+			}
+		} else if (t.startsWith("@")) {
+			if (out.reporter === undefined) {
+				out.reporter = t.replace(/^@+/, "");
+				continue;
+			}
+		}
+		out.task = toks.slice(i).join(" ");
+		break;
+	}
+	return out;
 }
 
 /**

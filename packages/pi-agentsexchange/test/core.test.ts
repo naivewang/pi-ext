@@ -6,6 +6,7 @@ import {
 	describe,
 	isSweepable,
 	nextWatermark,
+	parseWorkerArgs,
 	parseWorkerConfig,
 	parseWorkerMarker,
 	resolveConfig,
@@ -277,4 +278,44 @@ test("describe: emergency is urgent and names the sender", () => {
 	assert.match(s, /EMERGENCY from @faint_moss191/);
 	assert.match(s, /service restart in 5 minutes/);
 	assert.match(s, /act now/i);
+});
+
+test("parseWorkerArgs: empty → status (no fields)", () => {
+	assert.deepEqual(parseWorkerArgs(""), {});
+	assert.deepEqual(parseWorkerArgs("   "), {});
+});
+
+test("parseWorkerArgs: off wins, extra text ignored", () => {
+	assert.deepEqual(parseWorkerArgs("off"), { off: true });
+	assert.deepEqual(parseWorkerArgs("OFF please"), { off: true });
+});
+
+test("parseWorkerArgs: reporter, issue and task", () => {
+	assert.deepEqual(parseWorkerArgs("@elvinw"), { reporter: "elvinw" });
+	assert.deepEqual(parseWorkerArgs("on @elvinw #32 fix the race"), {
+		reporter: "elvinw",
+		issue: 32,
+		task: "fix the race",
+	});
+	assert.deepEqual(parseWorkerArgs("@elvinw #7"), { reporter: "elvinw", issue: 7 });
+});
+
+test("parseWorkerArgs: bare words are task text, not a reporter", () => {
+	assert.deepEqual(parseWorkerArgs("fix the flaky test"), { task: "fix the flaky test" });
+	assert.deepEqual(parseWorkerArgs("#12"), { issue: 12 });
+});
+
+test("parseWorkerMarker: source 'command' round-trips", () => {
+	const m = parseWorkerMarker(
+		JSON.stringify({
+			sessionId: "s1",
+			reporter: "r",
+			pid: 5,
+			hostname: "h",
+			startedAt: "x",
+			updatedAt: "y",
+			source: "command",
+		}),
+	);
+	assert.equal(m?.source, "command");
 });

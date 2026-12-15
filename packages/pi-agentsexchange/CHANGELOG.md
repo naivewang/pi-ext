@@ -18,6 +18,10 @@
   with the `/api/worker/report` endpoint (migration 011); until then stop
   reports fail safely and the marker sweep retries. No step asks the user
   for input: env or agent-driven arming, automatic reporting.
+- **`/workermode` slash command** — the user-facing workermode toggle:
+  `/workermode @reporter [#issue] [task...]` arms, `/workermode off` disarms,
+  `/workermode` shows status. The agent-armed `workermode` tool and env
+  arming (headless runs) remain.
 - **Emergency (contingency) notifications**: a new `emergency_notify` MCP
   tool and `POST /api/notify/emergency` REST endpoint, restricted to the
   **elevated group** (granted to `elvinw` and `faint_moss191` via migration

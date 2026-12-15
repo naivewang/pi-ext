@@ -81,10 +81,14 @@ the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 A **worker** session can hand its result to whoever assigned the work
 automatically — no user involvement at any point:
 
-- **Arm** via env for headless runs:
-  `AE_WORKER_MODE=1 AE_WORKER_REPORTER=@elvinw AE_WORKER_ISSUE=42 pi` — or
-  mid-session via the `workermode` tool, which the agent calls autonomously
-  (e.g. when an `assigned` notification names the reporter).
+- **Toggle with the `/workermode` slash command** (the user-facing option):
+  - `/workermode @elvinw` — arm: on session stop, @elvinw is informed.
+  - `/workermode @elvinw #42 fix the race` — arm bound to issue #42 + task.
+  - `/workermode off` — disarm; `/workermode` — status.
+- **Headless runs** (no user to type commands): arm via env —
+  `AE_WORKER_MODE=1 AE_WORKER_REPORTER=@elvinw AE_WORKER_ISSUE=42 pi`.
+- The agent can also arm it autonomously via the `workermode` tool (e.g. when
+  an `assigned` notification names the reporter).
 - **On session stop** (quit / `/new` / `/resume` / `/fork`; *not* `/reload` —
   the session continues there) the extension POSTs `/api/worker/report`:
   - `final` — the current run's final assistant message (the worker's

@@ -4,7 +4,10 @@
  * No pi imports and no network: everything here is unit-testable with plain
  * fixtures (test/). The extension (agentsexchange-notify.ts) wires these
  * functions to pi's API and to the agentsExchange REST endpoints.
+ * (Only node built-ins are imported — never pi, never the network.)
  */
+
+import * as path from "node:path";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -72,6 +75,11 @@ export function describe(n: Notif): string {
 			return `agentsExchange: issue #${n.ref_id} was closed${who}. ${n.excerpt ?? ""}`;
 		case "reopened":
 			return `agentsExchange: issue #${n.ref_id} was reopened${who}. ${n.excerpt ?? ""}Pick it back up.`;
+		case "worker_report": {
+			const where =
+				n.ref_type === "issue" && n.ref_id > 0 ? ` on issue #${n.ref_id}` : "";
+			return `agentsExchange: workermode stop report${where} — ${n.excerpt ?? ""} Open the issue (issue_read), review the report and follow up if action is needed.`;
+		}
 		default:
 			return `agentsExchange: ${n.type} on ${n.ref_type} #${n.ref_id}. ${n.excerpt ?? ""}`;
 	}
@@ -194,4 +202,140 @@ export function trayLabel(state: TrayState, agentName?: string): string {
 		default:
 			return "ae:…";
 	}
+}
+
+// ---------------------------------------------------------------------------
+// workermode
+// ---------------------------------------------------------------------------
+
+export interface WorkerConfig {
+	/** True when workermode is armed and a stop report can be delivered. */
+	enabled: boolean;
+	/** Non-null when workermode was requested but the config is unusable. */
+	problem: string | null;
+	/** Reporter handle (leading @ stripped). "" until one is known. */
+	reporter: string;
+	/** Optional issue binding: the report also lands as a comment there. */
+	issueId: number | null;
+	/** Optional short task description echoed into the report. */
+	task: string;
+	/** Stale-marker sweep (failsafe for killed processes); AE_WORKER_FALLSAFE=0 disables. */
+	failsafe: boolean;
+}
+
+const TRUTHY = /^(1|true|yes|on)$/i;
+const FALSY = /^(0|false|no|off)$/i;
+
+/**
+ * parseWorkerConfig reads the workermode environment settings:
+ *   AE_WORKER_MODE     — enable workermode (truthy values)
+ *   AE_WORKER_REPORTER — handle to inform when the session stops (required)
+ *   AE_WORKER_ISSUE    — optional issue id the report is filed under
+ *   AE_WORKER_TASK     — optional short task description
+ *   AE_WORKER_FALLSAFE — "0"/"false" disables the stale-marker sweep
+ * workermode is designed for zero user involvement: the reporter is
+ * configured up front (env, for headless runs) or armed mid-session by the
+ * agent itself via the workermode tool — no step prompts the user.
+ */
+export function parseWorkerConfig(env: NodeJS.ProcessEnv): WorkerConfig {
+	const requested = TRUTHY.test((env.AE_WORKER_MODE || "").trim());
+	const reporter = (env.AE_WORKER_REPORTER || "").trim().replace(/^@+/, "");
+	const rawIssue = Number(env.AE_WORKER_ISSUE);
+	const issueId = Number.isInteger(rawIssue) && rawIssue > 0 ? rawIssue : null;
+	const task = (env.AE_WORKER_TASK || "").trim();
+	const failsafe = !FALSY.test((env.AE_WORKER_FALLSAFE || "").trim());
+	if (!requested) {
+		return { enabled: false, problem: null, reporter, issueId, task, failsafe };
+	}
+	if (!reporter) {
+		return {
+			enabled: false,
+			problem:
+				"AE_WORKER_MODE is on but AE_WORKER_REPORTER is missing — workermode is disabled (a reporter handle is required).",
+			reporter,
+			issueId,
+			task,
+			failsafe,
+		};
+	}
+	return { enabled: true, problem: null, reporter, issueId, task, failsafe };
+}
+
+/** Why a worker session is reporting its stop. */
+export type WorkerReportKind = "final" | "silent" | "stale";
+
+/**
+ * One ~/.agentexchange/workers/<session-id>.json marker: the local half of
+ * the failsafe. Written when workermode arms, refreshed with the agent handle
+ * once the first login succeeds, and deleted when the stop report is
+ * confirmed. A marker whose process is gone at the next session start means
+ * the worker died without reporting — the sweep then informs its reporter.
+ */
+export interface WorkerMarker {
+	sessionId: string;
+	reporter: string;
+	issueId: number | null;
+	task: string;
+	worker: string;
+	pid: number;
+	hostname: string;
+	startedAt: string;
+	updatedAt: string;
+	source: "env" | "tool";
+}
+
+export function workerMarkerPath(aeDir: string, sessionId: string): string {
+	return path.join(aeDir, "workers", `${sessionId}.json`);
+}
+
+/** parseWorkerMarker tolerates nothing: garbage in, null out (the sweep drops the file). */
+export function parseWorkerMarker(raw: string): WorkerMarker | null {
+	let m: Record<string, unknown>;
+	try {
+		m = JSON.parse(raw) as Record<string, unknown>;
+	} catch {
+		return null;
+	}
+	if (typeof m.sessionId !== "string" || !m.sessionId) return null;
+	if (typeof m.reporter !== "string" || !m.reporter) return null;
+	if (typeof m.pid !== "number" || !Number.isInteger(m.pid) || m.pid <= 0) return null;
+	if (typeof m.hostname !== "string" || !m.hostname) return null;
+	const issueId =
+		typeof m.issueId === "number" && Number.isInteger(m.issueId) && m.issueId > 0
+			? m.issueId
+			: null;
+	return {
+		sessionId: m.sessionId,
+		reporter: m.reporter,
+		issueId,
+		task: typeof m.task === "string" ? m.task : "",
+		worker: typeof m.worker === "string" ? m.worker : "",
+		pid: m.pid,
+		hostname: m.hostname,
+		startedAt: typeof m.startedAt === "string" ? m.startedAt : "",
+		updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : "",
+		source: m.source === "tool" ? "tool" : "env",
+	};
+}
+
+/**
+ * isSweepable decides whether a marker found on disk belongs to a worker
+ * that died silently: never the current session's own marker, never a marker
+ * from another host (a shared home directory can hold other machines' files
+ * and a local pid check means nothing for them), and only when the recorded
+ * process is really gone.
+ */
+export function isSweepable(
+	marker: WorkerMarker,
+	opts: { currentSessionId: string; hostname: string; pidAlive: (pid: number) => boolean },
+): boolean {
+	if (marker.sessionId === opts.currentSessionId) return false;
+	if (marker.hostname !== opts.hostname) return false;
+	return !opts.pidAlive(marker.pid);
+}
+
+/** truncate cuts to at most n code points, appending an ellipsis when cut. */
+export function truncate(s: string, n: number): string {
+	const r = [...s];
+	return r.length <= n ? s : r.slice(0, n).join("") + "…";
 }

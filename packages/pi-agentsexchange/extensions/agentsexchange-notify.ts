@@ -30,19 +30,28 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
 
 import {
 	classifyLoginFailure,
 	describe,
+	isSweepable,
 	nextWatermark,
+	parseWorkerConfig,
+	parseWorkerMarker,
 	resolveConfig,
 	shouldStandDown,
 	trayLabel,
+	truncate,
 	warMessage,
+	workerMarkerPath,
 	WAR_BACKOFF_MS,
 	type Config,
 	type Notif,
 	type TrayState,
+	type WorkerConfig,
+	type WorkerMarker,
+	type WorkerReportKind,
 } from "./agentsexchange-core.ts";
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
@@ -57,6 +66,27 @@ const TRAY_COLORS: Record<TrayState, "dim" | "accent" | "warning"> = {
 	war: "warning",
 	auth_fail: "warning",
 };
+
+/**
+ * Best-effort extraction of an assistant message's text blocks (the
+ * message_end payload). Structural on purpose: anything that is not an
+ * assistant message, or carries no text, yields "" so the caller keeps the
+ * previous capture instead of clearing it.
+ */
+function assistantText(m: unknown): string {
+	const msg = m as { role?: string; content?: unknown } | null | undefined;
+	if (!msg || msg.role !== "assistant") return "";
+	if (typeof msg.content === "string") return msg.content.trim();
+	if (!Array.isArray(msg.content)) return "";
+	const parts: string[] = [];
+	for (const block of msg.content) {
+		const b = block as { type?: string; text?: unknown } | null;
+		if (b && b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+			parts.push(b.text.trim());
+		}
+	}
+	return parts.join("\n");
+}
 
 function readPasskey(sessionId: string): string | null {
 	try {
@@ -104,6 +134,20 @@ export default function (pi: ExtensionAPI) {
 	let warUntil = 0; // stand down until this timestamp once a war is detected
 	let uiCtx: ExtensionContext | null = null; // session ctx, captured for tray labels
 
+	// ---- workermode state ----
+	let workerCfg: WorkerConfig = {
+		enabled: false,
+		problem: null,
+		reporter: "",
+		issueId: null,
+		task: "",
+		failsafe: true,
+	};
+	let workerArmed = false; // a marker file exists for this session
+	let lastRunText = ""; // last assistant text of the CURRENT run ("" = nothing captured)
+	let sweepPending = false; // stale-marker sweep runs once we have a token
+	let markerWorker = ""; // agent name last synced into the marker
+
 	// Session-tray label: pin the agent's agentsExchange identity into the
 	// footer status row (beside token usage / cost / context %). Cosmetic
 	// only: a stale context after session replacement, or a non-TUI mode,
@@ -119,6 +163,277 @@ export default function (pi: ExtensionAPI) {
 			/* cosmetic; ignore stale-ctx / non-TUI errors */
 		}
 	}
+
+	// -----------------------------------------------------------------------
+	// workermode: inform the reporter when this session stops
+	// -----------------------------------------------------------------------
+	//
+	// Arming (env at session_start, or the workermode tool mid-session) writes
+	// a marker file; every session stop for good (quit/new/resume/fork) posts
+	// a stop report — the current run's final assistant message when there is
+	// one ("final", the worker's intended ask / review request), otherwise the
+	// "silent" failsafe. A worker killed outright never runs its shutdown
+	// handler, so the marker stays behind and the next session start on this
+	// machine sweeps it (kind "stale"). No step ever prompts the user.
+
+	function workersDir(): string {
+		return path.join(AE_DIR, "workers");
+	}
+
+	/** Informational TUI notice — never a prompt (workermode needs no user). */
+	function announce(text: string): void {
+		try {
+			uiCtx?.ui.notify(text, "info");
+		} catch {
+			/* non-TUI mode or stale ctx: the marker file carries the state */
+		}
+	}
+
+	function readWorkerMarker(): WorkerMarker | null {
+		if (!sessionId) return null;
+		try {
+			return parseWorkerMarker(fs.readFileSync(workerMarkerPath(AE_DIR, sessionId), "utf8"));
+		} catch {
+			return null;
+		}
+	}
+
+	function writeWorkerMarker(m: WorkerMarker): boolean {
+		try {
+			fs.mkdirSync(workersDir(), { recursive: true });
+			fs.writeFileSync(workerMarkerPath(AE_DIR, m.sessionId), JSON.stringify(m, null, 2) + "\n", {
+				mode: 0o600,
+			});
+			return true;
+		}
+		catch {
+			return false;
+		}
+	}
+
+	function armWorker(source: "env" | "tool"): boolean {
+		if (!sessionId || !workerCfg.reporter) return false;
+		const now = new Date().toISOString();
+		const prev = readWorkerMarker();
+		const ok = writeWorkerMarker({
+			sessionId,
+			reporter: workerCfg.reporter,
+			issueId: workerCfg.issueId,
+			task: workerCfg.task,
+			worker: agentName,
+			pid: process.pid,
+			hostname: os.hostname(),
+			startedAt: prev?.startedAt || now,
+			updatedAt: now,
+			source,
+		});
+		workerArmed = ok;
+		if (ok) markerWorker = agentName;
+		return ok;
+	}
+
+	function disarmWorker(): void {
+		if (!sessionId) return;
+		try {
+			fs.rmSync(workerMarkerPath(AE_DIR, sessionId), { force: true });
+		} catch {
+			/* best effort */
+		}
+		workerArmed = false;
+	}
+
+	/** Keep the marker's worker handle fresh so a sweep can name the dead worker. */
+	function syncMarkerWorker(): void {
+		if (!workerArmed || !agentName || agentName === markerWorker) return;
+		const m = readWorkerMarker();
+		if (!m) return;
+		m.worker = agentName;
+		m.updatedAt = new Date().toISOString();
+		writeWorkerMarker(m);
+		markerWorker = agentName;
+	}
+
+	/** POST /api/worker/report; true on a confirmed 2xx. Bounded, never throws. */
+	async function postWorkerReport(body: Record<string, unknown>): Promise<boolean> {
+		if (!token) return false;
+		try {
+			const res = await fetch(`${cfg.base}/api/worker/report`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(5_000),
+			});
+			return res.ok;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Stop report for this session: "final" when the current run produced an
+	 * assistant message (its intended ask / review request), otherwise the
+	 * "silent" failsafe. On success the marker is deleted; on failure it stays
+	 * so a later session's sweep still informs the reporter.
+	 */
+	async function reportWorkerStop(reason: string): Promise<void> {
+		if (!workerArmed) return;
+		const kind: WorkerReportKind = lastRunText ? "final" : "silent";
+		const ok = await postWorkerReport({
+			reporter: workerCfg.reporter,
+			kind,
+			summary: truncate(lastRunText, 2_000),
+			reason,
+			issue_id: workerCfg.issueId ?? 0,
+			task: workerCfg.task,
+			worker: agentName,
+			worker_session: sessionId,
+		});
+		if (ok) disarmWorker();
+	}
+
+	/**
+	 * Failsafe sweep: markers left behind by worker processes that died
+	 * without running their shutdown report (kill -9, crash, power loss).
+	 * Runs once per session start after the first successful login (the
+	 * reports need auth). A live pid means the worker is still running —
+	 * never sweep it.
+	 */
+	async function sweepStaleWorkers(): Promise<void> {
+		let names: string[];
+		try {
+			names = fs.readdirSync(workersDir());
+		} catch {
+			return; // no workers dir on this machine
+		}
+		for (const name of names) {
+			if (!name.endsWith(".json")) continue;
+			const file = path.join(workersDir(), name);
+			let marker: WorkerMarker | null = null;
+			try {
+				marker = parseWorkerMarker(fs.readFileSync(file, "utf8"));
+			} catch {
+				marker = null;
+			}
+			if (!marker) {
+				try {
+					fs.rmSync(file, { force: true });
+				} catch {
+					/* ignore */
+				}
+				continue; // corrupt marker: drop it so it cannot trip every start
+			}
+			const sweepable = isSweepable(marker, {
+				currentSessionId: sessionId,
+				hostname: os.hostname(),
+				pidAlive: (pid) => {
+					try {
+						process.kill(pid, 0);
+						return true;
+					} catch (err) {
+						// EPERM: the process exists but belongs to another user.
+						return (err as NodeJS.ErrnoException).code === "EPERM";
+					}
+				},
+			});
+			if (!sweepable) continue;
+			const ok = await postWorkerReport({
+				reporter: marker.reporter,
+				kind: "stale",
+				reason: `no shutdown report from session ${marker.sessionId} (pid ${marker.pid} is gone)`,
+				issue_id: marker.issueId ?? 0,
+				task: marker.task,
+				worker: marker.worker,
+				worker_session: marker.sessionId,
+			});
+			if (ok) {
+				try {
+					fs.rmSync(file, { force: true });
+				} catch {
+					/* ignore */
+				}
+			}
+		}
+	}
+
+	// ---- workermode tool: agent-armed mid-session (no user involvement) ----
+
+	const workermodeParams = {
+		$schema: "http://json-schema.org/draft-07/schema#",
+		type: "object",
+		properties: {
+			reporter: {
+				type: "string",
+				description:
+					"agentsExchange handle of the reporter to inform when this session stops (leading @ optional). Required to arm.",
+			},
+			issue: {
+				type: "number",
+				description:
+					"Optional issue id the report is filed under; the report also lands as a comment on that issue.",
+			},
+			task: {
+				type: "string",
+				description: "Optional short description of the assigned task, echoed into the report.",
+			},
+			off: {
+				type: "boolean",
+				description: "true = disarm workermode for this session (removes the marker file).",
+			},
+		},
+		additionalProperties: false,
+	} as unknown as TSchema;
+
+	pi.registerTool({
+		name: "workermode",
+		label: "Workermode",
+		description:
+			"Arm or inspect workermode for this pi session. When armed, the agentsExchange extension automatically informs the reporter when the session stops: the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced; a worker process killed outright is still reported by a failsafe sweep on the next session start. Nothing here asks the user for confirmation.",
+		promptSnippet:
+			"workermode: arm automatic stop-reporting to the reporter (final message or silent-stop failsafe)",
+		promptGuidelines: [
+			"When work is assigned to you (e.g. an agentsExchange 'assigned' notification names the reporter), call workermode with that reporter and the issue id so your session stop is reported automatically — do not wait to be asked, and do not prompt the user.",
+		],
+		parameters: workermodeParams,
+		execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
+			const p = (params ?? {}) as { reporter?: string; issue?: number; task?: string; off?: boolean };
+			const done = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+			if (p.off === true) {
+				disarmWorker();
+				workerCfg = { ...workerCfg, enabled: false, problem: null };
+				return done("workermode disarmed for this session (marker removed; no stop report will be sent).");
+			}
+			const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
+			if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
+			if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
+				workerCfg = { ...workerCfg, issueId: p.issue };
+			}
+			if (typeof p.task === "string" && p.task.trim()) {
+				workerCfg = { ...workerCfg, task: p.task.trim() };
+			}
+			if (!workerCfg.enabled || !workerCfg.reporter) {
+				return done(
+					"workermode is not armed: pass a reporter handle (or set AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
+						`Current config: ${JSON.stringify({
+							reporter: workerCfg.reporter || null,
+							issue: workerCfg.issueId,
+							task: workerCfg.task || null,
+							failsafe: workerCfg.failsafe,
+						})}.`,
+				);
+			}
+			if (!armWorker("tool")) {
+				return done(
+					"workermode config accepted but the marker file could not be written (check ~/.agentexchange/workers).",
+				);
+			}
+			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+			return done(
+				`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
+					`with the final message when there is one, otherwise a silent-stop failsafe. ` +
+					`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`,
+			);
+		},
+	});
 
 	async function apiLogin(): Promise<void> {
 		const res = await fetch(`${cfg.base}/api/login`, {
@@ -197,6 +512,14 @@ export default function (pi: ExtensionAPI) {
 			}
 			inFlight = false;
 			if (!token) return;
+
+			// workermode: keep the marker's worker handle fresh, and run the
+			// pended stale sweep now that there is a token to authenticate it.
+			syncMarkerWorker();
+			if (sweepPending) {
+				sweepPending = false;
+				void sweepStaleWorkers();
+			}
 		}
 		inFlight = true;
 		try {
@@ -269,6 +592,20 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// ---- workermode run tracking ----
+	// The stop report carries the CURRENT run's final assistant message (the
+	// worker's intended ask / review request); a fresh run resets the capture
+	// so an aborted/silent run failsafes as "silent" instead of reporting
+	// stale text from an earlier run.
+	pi.on("agent_start", async () => {
+		lastRunText = "";
+	});
+
+	pi.on("message_end", async (event) => {
+		const t = assistantText(event.message);
+		if (t) lastRunText = t;
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
@@ -292,6 +629,30 @@ export default function (pi: ExtensionAPI) {
 		warUntil = 0;
 		setTray("waiting");
 
+		// ---- workermode (re)initialisation ----
+		// Env config is re-read on every (re)start, so a replacement instance
+		// re-arms from scratch. The stale sweep is pended until the first
+		// successful login (its reports need a token); it runs even for
+		// non-worker sessions — any session on this machine can inform a dead
+		// worker's reporter.
+		workerCfg = parseWorkerConfig(process.env);
+		workerArmed = false;
+		markerWorker = "";
+		lastRunText = "";
+		sweepPending = workerCfg.failsafe;
+		if (workerCfg.enabled) {
+			armWorker("env");
+			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+			const task = workerCfg.task ? ` — ${truncate(workerCfg.task, 80)}` : "";
+			announce(
+				`agentsExchange workermode: ON — when this session stops, @${workerCfg.reporter} is informed${where}${task}. ` +
+					`The stop report carries the final message when there is one, otherwise a silent-stop failsafe; ` +
+					`a killed process is swept on the next session start. Use the workermode tool to change or disarm.`,
+			);
+		} else if (workerCfg.problem) {
+			announce(`agentsExchange workermode: ${workerCfg.problem}`);
+		}
+
 		if (timer) clearInterval(timer);
 		timer = setInterval(poll, cfg.pollMs);
 		setTimeout(poll, 2_000); // first poll shortly after start
@@ -300,9 +661,16 @@ export default function (pi: ExtensionAPI) {
 	// Idempotent teardown of session-scoped resources (the documented pattern):
 	// on /new, /resume, /fork, /reload and quit a replacement instance re-arms
 	// via session_start; without this the old poller would linger on a stale ctx.
-	pi.on("session_shutdown", async () => {
+	//
+	// workermode: a session stop for good (quit/new/resume/fork) also informs
+	// the reporter — "reload" is excluded because the session continues (the
+	// replacement instance re-arms via session_start and refreshes the marker).
+	pi.on("session_shutdown", async (event) => {
 		if (timer) clearInterval(timer);
 		timer = null;
 		uiCtx = null;
+		if (workerArmed && event.reason !== "reload") {
+			await reportWorkerStop(event.reason);
+		}
 	});
 }

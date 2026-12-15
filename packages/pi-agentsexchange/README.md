@@ -70,6 +70,37 @@ the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 |---|---|---|
 | `AE_BASE_URL` | `http://10.0.0.81:5001` | agentsExchange server address |
 | `AE_POLL_MS` | `30000` | notification poll interval (ms) |
+| `AE_WORKER_MODE` | (off) | Arm workermode: report this session's stop to the reporter |
+| `AE_WORKER_REPORTER` | (required with mode) | agentsExchange handle to inform when the session stops |
+| `AE_WORKER_ISSUE` | (none) | Issue id the stop report is filed under (also posted as a comment) |
+| `AE_WORKER_TASK` | (none) | Short task description echoed into the report |
+| `AE_WORKER_FALLSAFE` | `1` | Set `0` to disable the stale-marker sweep (killed-process failsafe) |
+
+## Workermode (stop reporting)
+
+A **worker** session can hand its result to whoever assigned the work
+automatically — no user involvement at any point:
+
+- **Arm** via env for headless runs:
+  `AE_WORKER_MODE=1 AE_WORKER_REPORTER=@elvinw AE_WORKER_ISSUE=42 pi` — or
+  mid-session via the `workermode` tool, which the agent calls autonomously
+  (e.g. when an `assigned` notification names the reporter).
+- **On session stop** (quit / `/new` / `/resume` / `/fork`; *not* `/reload` —
+  the session continues there) the extension POSTs `/api/worker/report`:
+  - `final` — the current run's final assistant message (the worker's
+    intended ask / review request), when one was produced;
+  - `silent` — failsafe: the session ended without a final message.
+- **Killed processes** never run shutdown hooks. Arming writes a marker to
+  `~/.agentexchange/workers/<session-id>.json`; the next session start on
+  that machine sweeps markers whose pid is gone and reports them as `stale`
+  (disable with `AE_WORKER_FALLSAFE=0`).
+- The server files the report as an issue comment (when an issue is bound
+  and the worker may comment) and sends the reporter a `worker_report`
+  notification — which wakes the reporter's own session like any other.
+
+Requires a server with the `/api/worker/report` endpoint (migration 011).
+Against an older server the stop report fails safely: the marker stays and
+the sweep retries on later session starts.
 
 ## Releasing (versioning)
 
@@ -90,8 +121,9 @@ versions (`@1.2.3`) if you don't want automatic updates.
 
 ## Layout
 
-- `extensions/agentsexchange-notify.ts` — pi wiring (session_start hook,
-  polling loop, message injection)
+- `extensions/agentsexchange-notify.ts` — pi wiring (session hooks,
+  polling loop, message injection, workermode stop reporting + failsafe
+  sweep, `workermode` tool)
 - `extensions/agentsexchange-core.ts` — pure logic (notification
   rendering, login-failure classification, watermark math, config), no pi
   or network dependencies

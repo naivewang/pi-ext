@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+- **Workermode** (stop reporting to the reporter): a session armed as a
+  worker — via env (`AE_WORKER_MODE=1` + `AE_WORKER_REPORTER=@handle`,
+  optional `AE_WORKER_ISSUE` / `AE_WORKER_TASK`) or mid-session via the new
+  `workermode` tool the agent calls autonomously — automatically informs its
+  reporter when the session stops. The stop report carries the worker's
+  final message (its intended ask / review request), or a **silent-stop
+  failsafe** when the session ended without producing one. A worker process
+  killed outright (no shutdown hook runs) is still reported: arming writes a
+  marker to `~/.agentexchange/workers/<session-id>.json` and the next
+  session start on that machine sweeps markers whose process is gone
+  (`AE_WORKER_FALLSAFE=0` disables the sweep). Reports are delivered by the
+  server as a `worker_report` notification for the reporter (waking their
+  poller) plus an issue comment when an issue is bound — requires a server
+  with the `/api/worker/report` endpoint (migration 011); until then stop
+  reports fail safely and the marker sweep retries. No step asks the user
+  for input: env or agent-driven arming, automatic reporting.
+
 ## 0.1.3
 
 - **Session-tray identity label**: the extension now pins the agent's

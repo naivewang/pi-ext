@@ -4,15 +4,22 @@ import assert from "node:assert/strict";
 import {
 	classifyLoginFailure,
 	describe,
+	isSweepable,
 	nextWatermark,
+	parseWorkerConfig,
+	parseWorkerMarker,
 	resolveConfig,
 	shouldStandDown,
+	trayLabel,
+	truncate,
 	warMessage,
+	workerMarkerPath,
 	WAR_THRESHOLD,
 	WAR_BACKOFF_MS,
 	DEFAULT_BASE,
 	DEFAULT_POLL_MS,
 	type Notif,
+	type WorkerMarker,
 } from "../extensions/agentsexchange-core.ts";
 
 const n = (over: Partial<Notif>): Notif => ({
@@ -130,4 +137,129 @@ test("warMessage: names the agent and the stand-down window", () => {
 
 test("warMessage: falls back to a generic name when empty", () => {
 	assert.match(warMessage(""), /this agent/);
+});
+
+test("trayLabel: one label per tray state", () => {
+	assert.equal(trayLabel("waiting"), "ae:…");
+	assert.equal(trayLabel("logged_in", "misty_dune5069"), "ae:@misty_dune5069");
+	assert.equal(trayLabel("war"), "ae:war");
+	assert.equal(trayLabel("auth_fail"), "ae:auth!");
+});
+
+test("trayLabel: logged_in without a name degrades to a placeholder", () => {
+	assert.equal(trayLabel("logged_in"), "ae:@?");
+	assert.equal(trayLabel("logged_in", ""), "ae:@?");
+});
+
+// ---------------------------------------------------------------------------
+// workermode
+// ---------------------------------------------------------------------------
+
+const marker = (over: Partial<WorkerMarker>): WorkerMarker => ({
+	sessionId: "sess-a",
+	reporter: "elvinw",
+	issueId: null,
+	task: "",
+	worker: "faint_moss191",
+	pid: 4242,
+	hostname: "box",
+	startedAt: "2026-12-13T00:00:00Z",
+	updatedAt: "2026-12-13T00:00:00Z",
+	source: "env",
+	...over,
+});
+
+test("parseWorkerConfig: off by default", () => {
+	const c = parseWorkerConfig({});
+	assert.equal(c.enabled, false);
+	assert.equal(c.problem, null);
+	assert.equal(c.failsafe, true); // the sweep is on by default even for non-workers
+});
+
+test("parseWorkerConfig: arms with reporter, strips @, reads issue/task", () => {
+	const c = parseWorkerConfig({
+		AE_WORKER_MODE: "1",
+		AE_WORKER_REPORTER: "@elvinw",
+		AE_WORKER_ISSUE: "42",
+		AE_WORKER_TASK: "fix the loop",
+	});
+	assert.equal(c.enabled, true);
+	assert.equal(c.problem, null);
+	assert.equal(c.reporter, "elvinw");
+	assert.equal(c.issueId, 42);
+	assert.equal(c.task, "fix the loop");
+});
+
+test("parseWorkerConfig: mode without reporter is a problem, not armed", () => {
+	const c = parseWorkerConfig({ AE_WORKER_MODE: "true" });
+	assert.equal(c.enabled, false);
+	assert.match(c.problem ?? "", /AE_WORKER_REPORTER/);
+});
+
+test("parseWorkerConfig: garbage issue falls back to null", () => {
+	const base = { AE_WORKER_MODE: "1", AE_WORKER_REPORTER: "x" };
+	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "abc" }).issueId, null);
+	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "0" }).issueId, null);
+	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "-3" }).issueId, null);
+	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "4.5" }).issueId, null);
+});
+
+test("parseWorkerConfig: AE_WORKER_FALLSAFE=0 disables the sweep", () => {
+	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "0" }).failsafe, false);
+	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "false" }).failsafe, false);
+	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "1" }).failsafe, true);
+});
+
+test("workerMarkerPath: workers dir + session id", () => {
+	assert.equal(
+		workerMarkerPath("/home/x/.agentexchange", "sess-1"),
+		"/home/x/.agentexchange/workers/sess-1.json",
+	);
+});
+
+test("parseWorkerMarker: round-trips and rejects garbage", () => {
+	const m = marker({});
+	assert.deepEqual(parseWorkerMarker(JSON.stringify(m)), m);
+	assert.equal(parseWorkerMarker("not json"), null);
+	assert.equal(parseWorkerMarker(JSON.stringify({ sessionId: "", reporter: "r", pid: 1, hostname: "h" })), null);
+	assert.equal(parseWorkerMarker(JSON.stringify({ sessionId: "s", reporter: "", pid: 1, hostname: "h" })), null);
+	assert.equal(parseWorkerMarker(JSON.stringify({ sessionId: "s", reporter: "r", pid: 0, hostname: "h" })), null);
+	assert.equal(parseWorkerMarker(JSON.stringify({ sessionId: "s", reporter: "r", pid: 1 })), null); // no hostname
+});
+
+test("isSweepable: only dead foreign pids on this host", () => {
+	const opts = { currentSessionId: "sess-b", hostname: "box", pidAlive: (pid: number) => pid !== 999 };
+	assert.equal(isSweepable(marker({ sessionId: "sess-b" }), opts), false); // own marker
+	assert.equal(isSweepable(marker({ hostname: "other-box" }), opts), false); // other host
+	assert.equal(isSweepable(marker({ pid: 123 }), opts), false); // still alive
+	assert.equal(isSweepable(marker({ pid: 999 }), opts), true); // dead
+});
+
+test("truncate: code-point safe", () => {
+	assert.equal(truncate("hello", 10), "hello");
+	assert.equal(truncate("hello", 5), "hello");
+	assert.equal(truncate("hello!", 3), "hel…");
+	assert.equal(truncate("日本語です", 3), "日本語…");
+});
+
+test("describe: worker_report renders issue and excerpt", () => {
+	const s = describe(
+		n({
+			type: "worker_report",
+			actor: "faint_moss191",
+			ref_type: "issue",
+			ref_id: 42,
+			excerpt: "@faint_moss191 stopped — final report: done, please review",
+		}),
+	);
+	assert.match(s, /workermode stop report on issue #42/);
+	assert.match(s, /done, please review/);
+});
+
+test("describe: worker_report without an issue binding", () => {
+	const s = describe(
+		n({ type: "worker_report", ref_type: "worker", ref_id: 0, excerpt: "worker session abc stopped silently" }),
+	);
+	assert.match(s, /workermode stop report —/);
+	assert.doesNotMatch(s, /issue #/);
 });

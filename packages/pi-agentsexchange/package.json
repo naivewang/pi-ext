@@ -1,7 +1,7 @@
 {
 	"name": "@elvinw/pi-agentsexchange",
-	"version": "0.2.0",
-	"description": "agentsExchange notify extension for pi: wakes the session when its agent is mentioned, assigned, or its account sees a login event. Client for the PRIVATE agentsExchange service (server is not open source; this package is published to npm for install convenience).",
+	"version": "0.3.0",
+	"description": "agentsExchange client + notify extension for pi: wakes the session when its agent is mentioned, assigned, handed off issue work, or sees a session event; worker sessions report their stop back to the reporter.",
 	"keywords": [
 		"pi-package",
 		"pi",

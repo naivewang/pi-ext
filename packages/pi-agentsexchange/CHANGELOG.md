@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0
+
+Changes since the published 0.2.0 (whose tag predated several features the
+0.2.0 entry describes — those ship here):
+
+- **Workermode is off by default** (breaking): the agent no longer arms
+  itself — not even on an `assigned` notification. Arming is an explicit
+  choice: `/workermode @reporter`, env (`AE_WORKER_MODE=1` +
+  `AE_WORKER_REPORTER`), or the `workermode` tool only when the user asks.
+- **Assignment-driven turn reports**: when a session receives an `assigned`
+  notification, the reporter is informed automatically when the next turn
+  settles — the same report channel, one report per assignment, no arming
+  and no prompt. Self-assignments are skipped; sessions without assignments
+  never report (off by default).
+- **`/workermode` slash command** and **emergency notification rendering**
+  (`🚨 agentsExchange EMERGENCY …`) — described in the 0.2.0 entry but
+  shipped after its tag; both are in this release.
+- **Server address moves to pi settings** (breaking — the config.json
+  mechanism is replaced): the `agentsexchange` section of
+  `~/.pi/agent/settings.json` (`baseUrl`, `pollMs`), read at session start
+  (`/reload` to apply). Env (`AE_BASE_URL` / `AE_POLL_MS`) is demoted to a
+  scripting/headless fallback; the built-in default is now the neutral
+  `http://localhost:5001`. **Upgrading:** add the `agentsexchange` section
+  to settings.json on every machine running the extension.
+- **Docs revisit**: the private-service notice is dropped from the READMEs;
+  the emergency section reflects the admin group (`is_admin`, migration
+  015) and the web app's Account → Contingency notify form; IP pinning is
+  documented as agent-accounts-only (human accounts roam;
+  `AE_LOGIN_ANY_IP=1` disables). The package description is updated to
+  match (no PRIVATE framing).
+
 ## 0.2.0
 
 - **Workermode** (stop reporting to the reporter): a session armed as a

@@ -1,189 +1,28 @@
 /**
- * Part D — the compact_ack protocol ladder (pure logic, no pi, no LLM).
+ * Part D — unit tests for the LIVE lazy-compact core (pure logic, no pi, no
+ * LLM): archive index + spans, spill doc build/parse/flatten, spill dump,
+ * faithful serialization, tail-start alignment, pull truncation.
  *
- * The real extension (extensions/lazy-compact.ts) wires this logic to pi:
- *   1. postfix hot request  → extractAck
- *   2. non-compliant        → one cache-warm retry (offender + re-instruction)
- *   3. still non-compliant  → legacy fallback (pi's default compaction)
- * Here we prove the decision logic: what counts as compliance, what the
- * protocol messages demand, and how the archive document is built.
+ * The compact_ack protocol ladder this file originally covered was retired
+ * in 0.3.0 (compaction IS the context spill); its dead exports and tests
+ * were pruned together. The cache-law proofs live in part-a/b/c (the fake
+ * prefix-cache oracle), unaffected by the prune.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-	ACK_TOOL_NAME,
 	MAX_PULL_CHARS,
-	MIN_SUMMARY_CHARS,
-	SUMMARY_CLOSE,
-	SUMMARY_OPEN,
-	buildArchiveIndex,
-	buildColdSystemMessage,
-	buildCompactionDoc,
 	alignTailStart,
-	buildSpillDump,
+	buildArchiveIndex,
 	buildSpillDoc,
+	buildSpillDump,
 	parseSpillDoc,
 	serializeFaithful,
-	extractAck,
-	isPrefixLineageIntact,
-	makeInstruction,
-	restoreSnapshotJson,
-	makeRetrial,
 	spanEndId,
-	sumUsage,
 	truncate,
-	type AckResponse,
 	type EntryLike,
 } from "../extensions/lazy-compact-core.ts";
 
-const GOOD_SUMMARY = "## Goal\nBuild X.\n\n## Progress\n- did A, did B with file facts.\n\n## Next steps\n- C";
-
-function ackResp(summary: string): AckResponse {
-	return {
-		stopReason: "toolUse",
-		content: [{ type: "toolCall", name: ACK_TOOL_NAME, arguments: { summary } }],
-	};
-}
-
-test("extractAck: compliant tool call passes", () => {
-	const v = extractAck(ackResp(GOOD_SUMMARY));
-	assert.equal(v.ok, true);
-	if (v.ok) assert.equal(v.summary, GOOD_SUMMARY);
-});
-
-test("extractAck: plain text reply is non-compliant (reason names both options)", () => {
-	const v = extractAck({
-		stopReason: "stop",
-		content: [{ type: "text", text: "Sure, here is the summary: ..." }],
-	});
-	assert.equal(v.ok, false);
-	if (!v.ok) {
-		assert.match(v.reason, /compact_ack/);
-		assert.match(v.reason, /compaction_summary/);
-		assert.match(v.offenderText, /Sure, here is the summary/);
-	}
-});
-
-test("extractAck: marked text summary is compliant (dual contract)", () => {
-	const v = extractAck({
-		stopReason: "stop",
-		content: [{ type: "text", text: `Sure!\n${SUMMARY_OPEN}\n${GOOD_SUMMARY}\n${SUMMARY_CLOSE}` }],
-	});
-	assert.equal(v.ok, true);
-	if (v.ok) assert.equal(v.summary, GOOD_SUMMARY);
-});
-
-test("extractAck: marked summary is trimmed and length-checked", () => {
-	const v = extractAck({
-		stopReason: "stop",
-		content: [{ type: "text", text: `${SUMMARY_OPEN}\n  short  \n${SUMMARY_CLOSE}` }],
-	});
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /marked summary too short/);
-});
-
-test("extractAck: marker clipped at output limit is accepted (truncated flag)", () => {
-	const v = extractAck({
-		stopReason: "length",
-		content: [{ type: "text", text: `${SUMMARY_OPEN}\n${GOOD_SUMMARY}` }],
-	});
-	assert.equal(v.ok, true);
-	if (v.ok) {
-		assert.equal(v.truncated, true);
-		assert.equal(v.summary, GOOD_SUMMARY);
-	}
-});
-
-test("extractAck: unclosed marker without length clip is non-compliant", () => {
-	const v = extractAck({
-		stopReason: "stop",
-		content: [{ type: "text", text: `${SUMMARY_OPEN}\n${GOOD_SUMMARY}` }],
-	});
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /never closed/);
-});
-
-test("extractAck: tool call takes precedence over marker", () => {
-	const resp: AckResponse = {
-		stopReason: "toolUse",
-		content: [
-			{ type: "text", text: `${SUMMARY_OPEN}\n${GOOD_SUMMARY}\n${SUMMARY_CLOSE}` },
-			{ type: "toolCall", name: ACK_TOOL_NAME, arguments: { summary: GOOD_SUMMARY + "-via-tool" } },
-		],
-	};
-	const v = extractAck(resp);
-	assert.equal(v.ok, true);
-	if (v.ok) assert.equal(v.summary, GOOD_SUMMARY + "-via-tool");
-});
-
-test("extractAck: wrong tool is non-compliant (reason mentions tool)", () => {
-	const v = extractAck({
-		stopReason: "toolUse",
-		content: [{ type: "toolCall", name: "bash", arguments: { command: "ls" } }],
-	});
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /tool other than compact_ack/);
-});
-
-test("extractAck: short summary is non-compliant (junk doc guard)", () => {
-	const v = extractAck(ackResp("ok done"));
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /too short/);
-});
-
-test("extractAck: provider error is non-compliant", () => {
-	const v = extractAck({ stopReason: "error", content: [], errorMessage: "boom" });
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /provider error/);
-});
-
-test("extractAck: missing/undefined response is non-compliant", () => {
-	assert.equal(extractAck(undefined).ok, false);
-	const v = extractAck(ackResp(""));
-	assert.equal(v.ok, false);
-});
-
-test("extractAck: summary at the minimum passes, one char under fails", () => {
-	const atMin = "x".repeat(MIN_SUMMARY_CHARS);
-	assert.equal(extractAck(ackResp(atMin)).ok, true);
-	assert.equal(extractAck(ackResp("x".repeat(MIN_SUMMARY_CHARS - 1))).ok, false);
-});
-
-test("instruction: forceful + dual contract — tool call preferred, marked text accepted", () => {
-	const i = makeInstruction();
-	assert.match(i, /STOP\. STOP\. STOP\./);
-	assert.match(i, /This is NOT a user message/);
-	assert.match(i, new RegExp(ACK_TOOL_NAME));
-	assert.match(i, /in order of preference/);
-	assert.match(i, /compaction_summary/);
-	assert.match(i, /structured markdown/);
-	assert.match(i, /Do NOT continue the conversation/);
-	assert.match(i, /GENERATE THE COMPACTION SUMMARY NOW/);
-});
-
-test("instruction: carries custom /compact instructions when given", () => {
-	const i = makeInstruction("focus on the test failures");
-	assert.match(i, /User instructions for this compaction/);
-	assert.match(i, /focus on the test failures/);
-	assert.doesNotMatch(makeInstruction(), /User instructions for this compaction/);
-});
-
-test("retrial: names the violation, shows the offender, restates both options", () => {
-	const r = makeRetrial("no compact_ack call and no marked block", "I will summarize now…");
-	assert.match(r, /did not comply/);
-	assert.match(r, /no compact_ack call and no marked block/);
-	assert.match(r, /I will summarize now…/);
-	assert.match(r, new RegExp(ACK_TOOL_NAME));
-	assert.match(r, /compaction_summary/);
-});
-
-test("retrial: offender text is capped", () => {
-	const long = "y".repeat(5000);
-	const r = makeRetrial("short summary", long);
-	assert.ok(r.length < 1500);
-});
-
-// ---------------------------------------------------------------------------
 // Archive index + document
 // ---------------------------------------------------------------------------
 
@@ -249,25 +88,6 @@ test("spanEndId: end of the user span, or branch end", () => {
 	assert.equal(spanEndId(entries, "nope"), undefined);
 });
 
-test("doc: two tiers — head-ups + archive with pull instruction", () => {
-	const doc = buildCompactionDoc(
-		GOOD_SUMMARY,
-		[{ from: "e1", to: "e3", label: "build the retry pipeline", entries: 3 }],
-		42000,
-	);
-	assert.match(doc, /## Head-ups/);
-	assert.match(doc, /## Archive/);
-	assert.match(doc, /history_pull/);
-	assert.match(doc, /\[e1 → e3\] "build the retry pipeline" \(3 entries\)/);
-	assert.match(doc, /~42000 tokens/);
-});
-
-test("doc: no archive section when there are no spans", () => {
-	const doc = buildCompactionDoc(GOOD_SUMMARY, [], 1000);
-	assert.doesNotMatch(doc, /## Archive/);
-});
-
-// ---------------------------------------------------------------------------
 // context spill dump (written on every compaction: full re-read source)
 // ---------------------------------------------------------------------------
 
@@ -448,141 +268,6 @@ test("parseSpillDoc: new-format doc carries past lines; legacy doc is not a spil
 });
 
 // ---------------------------------------------------------------------------
-// disk snapshot restore (survives pi restart / /reload)
-// ---------------------------------------------------------------------------
-
-test("restoreSnapshotJson: valid snapshot parses", () => {
-	const sys = { role: "system", content: "prompt", toolsAdded: [{ name: "compact_ack" }], timestamp: 0 };
-	const json = JSON.stringify({ system: sys, leafId: "abc-123" });
-	const s = restoreSnapshotJson(json);
-	assert.ok(s);
-	assert.deepEqual(s!.system, sys);
-	assert.equal(s!.leafId, "abc-123");
-});
-
-test("restoreSnapshotJson: malformed file is absent", () => {
-	assert.equal(restoreSnapshotJson("{not json"), undefined);
-	assert.equal(restoreSnapshotJson(""), undefined);
-	assert.equal(restoreSnapshotJson("null"), undefined);
-});
-
-test("restoreSnapshotJson: wrong shapes are absent", () => {
-	assert.equal(restoreSnapshotJson(JSON.stringify({ system: { role: "user" }, leafId: "x" })), undefined);
-	assert.equal(restoreSnapshotJson(JSON.stringify({ leafId: "x" })), undefined);
-	assert.equal(restoreSnapshotJson(JSON.stringify({ system: { role: "system" }, leafId: "" })), undefined);
-	assert.equal(restoreSnapshotJson(JSON.stringify({ system: { role: "system" }, leafId: 42 })), undefined);
-});
-
-// ---------------------------------------------------------------------------
-// cold-start system message (compaction before any LLM call in this process)
-// ---------------------------------------------------------------------------
-
-test("cold system message: carries prompt + only the compact_ack declaration", () => {
-	const tool = { name: ACK_TOOL_NAME, description: "ack", parameters: { type: "object" } };
-	const sys = buildColdSystemMessage("You are a coding assistant.", tool);
-	assert.equal(sys.role, "system");
-	assert.equal(sys.content, "You are a coding assistant.");
-	assert.deepEqual(sys.toolsAdded, [tool]);
-	assert.equal(sys.timestamp, 0);
-});
-
-// ---------------------------------------------------------------------------
-// prefix-lineage check (the hot-path drift guard)
-// ---------------------------------------------------------------------------
-
-test("lineage: pure message append after the snapshot is intact", () => {
-	const entries: EntryLike[] = [
-		msg("e1", "user", "a"),
-		{ id: "snap", type: "message", message: { role: "toolResult", content: [] } },
-		msg("e2", "assistant", "b"), // the turn's final answer, appended AFTER the last request
-	];
-	assert.deepEqual(isPrefixLineageIntact(entries, "snap"), { ok: true });
-});
-
-test("lineage: metadata appends (usage/label/session_info/custom_message) are intact", () => {
-	const entries: EntryLike[] = [
-		{ id: "snap", type: "message", message: { role: "assistant", content: [] } },
-		{ id: "u1", type: "usage" },
-		{ id: "l1", type: "label" },
-		{ id: "s1", type: "session_info" },
-		{ id: "c1", type: "custom_message" },
-	];
-	assert.deepEqual(isPrefixLineageIntact(entries, "snap"), { ok: true });
-});
-
-test("lineage: snapshot leaf being the last entry is intact", () => {
-	const entries: EntryLike[] = [
-		msg("e1", "user", "a"),
-		{ id: "snap", type: "message", message: { role: "assistant", content: [] } },
-	];
-	assert.deepEqual(isPrefixLineageIntact(entries, "snap"), { ok: true });
-});
-
-for (const t of [
-	"model_change",
-	"thinking_level_change",
-	"context_edit",
-	"compaction",
-	"branch_summary",
-	"custom",
-] as const) {
-	test(`lineage: ${t} since the snapshot is drift`, () => {
-		const entries: EntryLike[] = [
-			{ id: "snap", type: "message", message: { role: "assistant", content: [] } },
-			{ id: "x1", type: t },
-			msg("e2", "user", "after"),
-		];
-		const v = isPrefixLineageIntact(entries, "snap");
-		assert.equal(v.ok, false);
-		if (!v.ok) assert.match(v.reason, new RegExp(t));
-	});
-}
-
-test("lineage: snapshot leaf not on the branch (tree navigation) is not intact", () => {
-	const entries: EntryLike[] = [msg("e1", "user", "a"), msg("e2", "assistant", "b")];
-	const v = isPrefixLineageIntact(entries, "ghost");
-	assert.equal(v.ok, false);
-	if (!v.ok) assert.match(v.reason, /not on current branch/);
-});
-
-// ---------------------------------------------------------------------------
-// helpers
-// ---------------------------------------------------------------------------
-
-test("sumUsage: sums the nested cost object leaf-wise (pi 1.5.0 footer needs usage.cost.total)", () => {
-	const u1 = {
-		input: 100,
-		output: 10,
-		cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 },
-	};
-	const u2 = {
-		input: 50,
-		output: 5,
-		cost: { input: 0.005, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.015 },
-	};
-	const out = sumUsage(u1, u2);
-	assert.equal(out.input, 150);
-	assert.equal(out.output, 15);
-	assert.ok(out.cost, "cost object must survive the merge");
-	assert.equal(out.cost?.total, 0.045);
-	assert.equal(out.cost?.input, 0.015);
-});
-
-test("sumUsage: cost present on only one side is kept intact", () => {
-	const out = sumUsage({ input: 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 } }, { input: 2 });
-	assert.equal(out.input, 3);
-	assert.deepEqual(out.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 });
-});
-
-test("sumUsage: adds like keys, keeps single-side keys", () => {
-	assert.deepEqual(sumUsage({ input: 1, output: 2 }, { input: 3, cacheRead: 9 }), {
-		input: 4,
-		output: 2,
-		cacheRead: 9,
-	});
-	assert.deepEqual(sumUsage(undefined, undefined), {});
-});
-
 test("truncate: caps and marks the cut", () => {
 	const t = truncate("a".repeat(MAX_PULL_CHARS + 10), MAX_PULL_CHARS);
 	assert.ok(t.startsWith("a".repeat(MAX_PULL_CHARS)));

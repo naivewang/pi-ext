@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+**Post-fix — agent-initiated partial compaction.** A second compaction channel for the context *between* spills: the agent judges that a window of resolved turns is consumed and replaces it with a summary it guided — append-only, fully recoverable.
+
+- **`context_postfix` tool** (`turns`/`since` + required `guide` + `mode: "summary"|"omit"`): the window is whole SETTLED turns only — the in-flight turn is never a candidate. The summary comes from a standalone request — `[POSTFIX_SYSTEM_PROMPT] + [guide + serialized window]` — with an activity-aware silence timeout (the qq pattern); `mode: "omit"` drops the window without any call.
+- **Append-only application**: the window's first entry carries the replacement text in place, the rest are omitted (pi's `context_edit`, 1.4.0+; older pi is refused with a pointer at `/compact`). Originals are never touched — `history_pull(from, to)` re-reads them exactly like a spill region. Edits take effect from the next provider request.
+- **Failure-safe**: provider error, empty/short summary, silence timeout → zero edits applied, loud tool error, window intact.
+- **Cache laws** (`test/part-g-postfix-laws.test.ts`): the detached call reads nothing from cache and prefills the whole window (caveat: on a real `-np 1` slot it evicts the main KV — the next main turn re-prefills from the first edited entry); the prefix-extension alternative (live system + tools + context up to window end + guide) cache-reads everything but the guide; the edit's re-prefill cost is shape-independent.
+- **Observability**: a `postfix` log entry (span, freed tokens, guide, summary preview — rendered in the transcript) + `appendUsage({kind: "postfix"})`.
+- New pure module `postfix-core.ts` (window resolution, guards, replacement builder — no pi imports); `serializeEntryRange` is now shared by `history_pull` and the post-fix window. Dead code from the pre-0.3.0 design removed from core and the part-d tests.
+
 ## 0.3.3
 
 **Post-spill focus — the prompt shape right after a spill, for weak/local models.** Field observation: tool-calling struggled (huge thinking before simple command calls) *immediately after compaction*, at small context — so it is the post-spill prompt shape, not context length. Three anomalies fixed, all deterministic patches:

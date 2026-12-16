@@ -45,6 +45,11 @@ import {
 	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionToolContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+// Entry-renderer components for the post-fix log (the registerEntryRenderer
+// pattern). pi-tui is a transitive dependency of pi-coding-agent; the runtime
+// resolves it through pi's own copy (the extension loader aliases it), the
+// typecheck against the pinned devDependency.
+import { Box, Text } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import {
 	MAX_PULL_CHARS,
@@ -58,6 +63,16 @@ import {
 	truncate,
 	type EntryLike,
 } from "./lazy-compact-core.ts";
+import {
+	POSTFIX_LOG_CUSTOM_TYPE,
+	POSTFIX_MIN_SUMMARY_CHARS,
+	POSTFIX_SILENCE_TIMEOUT_MS,
+	POSTFIX_SYSTEM_PROMPT,
+	POSTFIX_TOOL_NAME,
+	buildPostfixReplacement,
+	resolvePostfixWindow,
+	type PostfixLogData,
+} from "./postfix-core.ts";
 
 // ---------------------------------------------------------------------------
 // Entry helpers over pi's raw session entries
@@ -81,6 +96,24 @@ function summarizedRegion(entries: SessionEntry[], firstKeptEntryId: string): Se
 		}
 	}
 	return entries.slice(compactIdx + 1, upper);
+}
+
+/**
+ * Faithful serialization of an entry range [fromId..toId] — shared by the
+ * history_pull re-read channel and the post-fix window. (0.3.2: pi's
+ * serializeConversation caps every tool result at 2000 chars — fine for ITS
+ * summarization use, but the re-read channels must return full content, or
+ * "re-read, don't remember" degrades to "re-read a 2KB preview". Same format
+ * as pi's serializer, zero truncation.)
+ */
+function serializeEntryRange(entries: SessionEntry[], fromId: string, toId?: string): string {
+	const i = entries.findIndex((e) => e.id === fromId);
+	const j = toId ? entries.findIndex((e) => e.id === toId) : i;
+	const slice = entries.slice(i, j + 1);
+	const messages = slice.flatMap((e) =>
+		e.type === "message" ? sessionEntryToContextMessages(e) : [],
+	);
+	return serializeFaithful(convertToLlm(messages) as never);
 }
 
 /** pi's FileOperations (Sets) → JSON-friendly sorted arrays. */
@@ -171,15 +204,7 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					],
 					details: { error: "bad-span" },
 				};
-			const slice = entries.slice(i, j + 1);
-			const messages = slice.flatMap((e) =>
-				e.type === "message" ? sessionEntryToContextMessages(e) : [],
-			);
-			// 0.3.2: faithful serialization — pi's serializeConversation caps
-			// every tool result at 2000 chars, which would truncate exactly the
-			// content (test output, error text, file contents) that a pull exists
-			// to recover.
-			const text = serializeFaithful(convertToLlm(messages) as never);
+			const text = serializeEntryRange(entries, p.from, toId);
 			return {
 				content: [
 					{
@@ -190,6 +215,267 @@ export default function lazyCompact(pi: ExtensionAPI) {
 				details: { from: p.from, to: toId ?? p.from, chars: text.length },
 			};
 		},
+	});
+
+	// ---- Agent-initiated partial compaction (post-fix) ----
+	//
+	// The agent judges that a WINDOW of recent turns is consumed and has it
+	// REPLACED by a summary — append-only context edits (pi's context_edit
+	// entries): the window's first entry carries the replacement text (it
+	// lands IN PLACE), the rest are omitted. Originals stay in the session
+	// file: history_pull recovers them by span, exactly like a spilled
+	// region. The threshold spill below stays the backstop; post-fix drags
+	// the growth between two compactions out. Pure logic (window resolution,
+	// guards, replacement text) lives in postfix-core.ts; this is the wiring.
+
+	// Hand-written JSON schema (same discipline as history_pull): the tool
+	// list is constant for the life of the session → a stable prompt prefix.
+	const postfixParams = {
+		$schema: "http://json-schema.org/draft-07/schema#",
+		type: "object",
+		properties: {
+			turns: {
+				type: "integer",
+				minimum: 1,
+				description:
+					"Compact the N most recent SETTLED turns (whole turns; the in-flight turn is never a candidate). Provide exactly one of turns / since.",
+			},
+			since: {
+				type: "string",
+				description:
+					"Compact from the turn whose first user message contains this text (case-insensitive) through the most recent settled turn. Provide exactly one of turns / since.",
+			},
+			guide: {
+				type: "string",
+				description:
+					"Compaction guide for the summarizer: what must survive (decisions + rationale, file states, exact commands/outputs that matter, open threads) and what may go. Required.",
+			},
+			mode: {
+				type: "string",
+				enum: ["summary", "omit"],
+				description:
+					"summary (default): a standalone request summarizes [guide + window] and the summary replaces the window. omit: drop the window from context without a summary call.",
+			},
+		},
+		required: ["guide"],
+		additionalProperties: false,
+	} as unknown as TSchema;
+
+	pi.registerTool({
+		name: POSTFIX_TOOL_NAME,
+		label: "Context Post-fix",
+		description:
+			"Compact resolved recent turns: the window (whole settled turns) is replaced in context by a summary of [guide + window] via append-only edits — the originals remain in the session file and stay re-readable with history_pull. Agent-initiated; keeps context lean between compactions.",
+		promptSnippet:
+			"context_postfix: replace resolved recent turns with an agent-guided summary (originals stay re-readable via history_pull)",
+		promptGuidelines: [
+			"Post-fix keeps context lean BETWEEN compactions: when recent turns are fully consumed (test output read, sub-task finished, decision settled), call context_postfix with turns or since + a guide. The window is replaced by a summary; originals remain pullable. Never post-fix the in-flight turn, and when in doubt leave the turn alone — a wrong post-fix costs a re-read, not data.",
+		],
+		parameters: postfixParams,
+		execute: async (_toolCallId, params, _signal, _onUpdate, ctx: ExtensionToolContext) => {
+			const p = params as { turns?: number; since?: string; guide: string; mode?: string };
+			const mode = p.mode === "omit" ? "omit" : "summary";
+			const guide = typeof p.guide === "string" ? p.guide.trim() : "";
+			const fail = (text: string) => ({
+				content: [{ type: "text" as const, text: `context_postfix: ${text}` }],
+				details: { error: text },
+			});
+			if (!guide) return fail("guide is required — say what must survive the compaction");
+
+			// Version gate: context edits (present since pi 1.4.0). The session
+			// manager handed to extensions is typed read-only, but the runtime
+			// object is the full SessionManager — the same guarded-call pattern
+			// pi-qq uses for appendUsage.
+			const sm = ctx.sessionManager;
+			const appendContextEdit = (
+				sm as unknown as {
+					appendContextEdit?: (targetId: string, replacement: { content: string } | null) => string;
+				}
+			).appendContextEdit;
+			if (typeof appendContextEdit !== "function")
+				return fail(
+					"this pi does not support context edits (SessionManager.appendContextEdit missing) — post-fix unavailable; use /compact instead",
+			);
+
+			const branch = sm.getBranch();
+			const res = resolvePostfixWindow(branch as unknown as EntryLike[], { turns: p.turns, since: p.since });
+			if (!res.ok)
+				return fail(
+					`${res.reason}${res.candidates?.length ? `. Settled candidates: ${res.candidates.join(", ")}` : ""}`,
+				);
+			const w = res.window;
+
+			// The window text: feeds the standalone request AND the freed-token
+			// estimate (both modes).
+			const windowText = serializeEntryRange(branch, w.fromId, w.toId);
+			const tokensApprox = Math.round(windowText.length / 4);
+
+			// The summary: one standalone request — [POSTFIX_SYSTEM_PROMPT] +
+			// [guide + serialized window] (user-directed shape; the cache laws
+			// for it and the prefix-extension alternative live in test/part-g).
+			// mode "omit" skips the call entirely.
+			let summary: string | undefined;
+			let usage: unknown;
+			if (mode === "summary") {
+				const model = ctx.model;
+				const registry = ctx.modelRegistry;
+				if (!model || typeof registry?.streamSimple !== "function")
+					return fail(
+						"no model / streamSimple unavailable — cannot summarize (mode: \"omit\" works without a model)",
+					);
+				if (!windowText.trim()) return fail("the window has no message content — nothing to summarize");
+
+				// Activity-aware silence timeout (the qq runMidTurnAnswer
+				// pattern): every event re-arms; only POSTFIX_SILENCE_TIMEOUT_MS
+				// of silence aborts. A hung call applies NOTHING.
+				const ac = new AbortController();
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				let fired = false;
+				const arm = () => {
+					if (fired) return;
+					if (timer !== undefined) clearTimeout(timer);
+					timer = setTimeout(() => {
+						fired = true;
+						ac.abort();
+					}, POSTFIX_SILENCE_TIMEOUT_MS);
+				};
+				try {
+					arm();
+					const stream = registry.streamSimple(
+						model,
+						{
+							systemPrompt: POSTFIX_SYSTEM_PROMPT,
+							messages: [
+								{
+									role: "user" as const,
+									content: `${guide}\n\n--- WINDOW (being compacted) ---\n\n${windowText}`,
+									timestamp: Date.now(),
+								},
+							],
+						},
+						{ signal: ac.signal },
+					);
+					for await (const ev of stream) arm();
+					if (timer !== undefined) clearTimeout(timer);
+					if (fired)
+						return fail(
+							"the standalone compaction request timed out (no output) — no edits applied; the window is intact",
+						);
+					const msg = await stream.result();
+					const parts: string[] = [];
+					for (const block of (msg as { content?: unknown } | undefined)?.content as
+						| Array<{ type?: string; text?: string }>
+						| undefined
+						?? []) {
+						if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+					}
+					summary = parts.join("\n").trim();
+					usage = (msg as { usage?: unknown } | undefined)?.usage;
+				} catch (err) {
+					if (timer !== undefined) clearTimeout(timer);
+					return fail(
+						`the standalone compaction request failed: ${err instanceof Error ? err.message : String(err)} — no edits applied; the window is intact`,
+					);
+				}
+				if (summary.length < POSTFIX_MIN_SUMMARY_CHARS)
+					return fail(
+						`summary too short (${summary.length} < ${POSTFIX_MIN_SUMMARY_CHARS} chars) — no edits applied; the window is intact`,
+					);
+			}
+
+			// Apply: the window's FIRST entry carries the replacement text (in
+			// place); the rest are omitted. Append-only — the originals are
+			// never touched, and the edits take effect from the NEXT provider
+			// request (the current run keeps its in-memory context).
+			const replacement = buildPostfixReplacement({
+				mode,
+				summary,
+				guide,
+				fromId: w.fromId,
+				toId: w.toId,
+				spans: w.spans,
+			});
+			try {
+				appendContextEdit.call(sm, w.targetIds[0], { content: replacement });
+				for (const id of w.targetIds.slice(1)) appendContextEdit.call(sm, id, null);
+			} catch (err) {
+				return fail(
+					`context edit failed: ${err instanceof Error ? err.message : String(err)} — some edits may have applied; re-check the window before retrying`,
+				);
+			}
+
+			// Log entry (rendered in the transcript below) + session usage stats.
+			const logData: PostfixLogData = {
+				from: w.fromId,
+				to: w.toId,
+				spans: w.spans,
+				targetCount: w.targetIds.length,
+				mode,
+				guide,
+				ts: Date.now(),
+				summaryPreview: summary ? summary.slice(0, 200) : undefined,
+				tokensApprox,
+			};
+			pi.appendEntry(POSTFIX_LOG_CUSTOM_TYPE, logData);
+			if (usage) {
+				const appendUsage = (pi as unknown as { appendUsage?: (record: unknown) => void }).appendUsage;
+				if (typeof appendUsage === "function")
+					appendUsage.call(pi, {
+						kind: "postfix",
+						provider: ctx.model?.provider ?? "?",
+						model: ctx.model?.id ?? "?",
+						usage,
+						note: "post-fix standalone compaction",
+					});
+			}
+			try {
+				ctx.ui.notify(
+					`lazy-compact: post-fix — ${w.spans} turn${w.spans === 1 ? "" : "s"} ${mode === "omit" ? "omitted" : "compacted"} (${w.fromId}→${w.toId}, ~${tokensApprox} tokens freed)`,
+					"info",
+			);
+			} catch {
+				// headless mode: no UI
+			}
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text:
+							`Post-fix applied: ${w.spans} turn${w.spans === 1 ? "" : "s"} (${w.targetIds.length} entries, ${w.fromId}→${w.toId}) ${mode === "omit" ? "omitted from context" : "replaced by a summary"} — ~${tokensApprox} tokens freed. ` +
+							`Append-only: the originals remain in the session file — re-read with history_pull(from: "${w.fromId}", to: "${w.toId}"). ` +
+							`The replacement takes effect from the next provider request (this run keeps its in-memory context).` +
+							(summary ? `\n\nSummary applied (echo):\n${truncate(summary, 2000)}` : ""),
+					},
+				],
+				details: { from: w.fromId, to: w.toId, spans: w.spans, mode, targets: w.targetIds.length, tokensApprox },
+			};
+		},
+	});
+
+	// The post-fix log renders in place (the qq-mid note pattern): what was
+	// compacted, the span to pull it back, the guide, and the summary preview.
+	pi.registerEntryRenderer<PostfixLogData>(POSTFIX_LOG_CUSTOM_TYPE, (entry, _options, theme) => {
+		const d = entry.data;
+		if (!d || typeof d.from !== "string" || typeof d.to !== "string") return undefined;
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		box.addChild(
+			new Text(
+				`${theme.fg("accent", `[post-fix · ${d.mode === "omit" ? "omitted" : "compacted"} ${d.spans ?? "?"} turn${d.spans === 1 ? "" : "s"}]`)} ${theme.fg("dim", "not in context — originals pullable; effective from the next request")}`,
+				0,
+				0,
+			),
+		);
+		box.addChild(
+			new Text(
+				`${theme.fg("accent", "span:")} ${d.from} → ${d.to}${d.tokensApprox ? ` · ~${d.tokensApprox} tokens freed` : ""}`,
+				0,
+				0,
+			),
+		);
+		if (typeof d.guide === "string" && d.guide) box.addChild(new Text(`${theme.fg("accent", "guide:")} ${d.guide}`, 0, 0));
+		if (typeof d.summaryPreview === "string" && d.summaryPreview)
+			box.addChild(new Text(`${theme.fg("accent", "summary:")} ${d.summaryPreview}${d.summaryPreview.length >= 200 ? " …" : ""}`, 0, 0));
+		return box;
 	});
 
 	// ---- Compaction = CONTEXT SPILL (deterministic, zero LLM, zero prefill) ----

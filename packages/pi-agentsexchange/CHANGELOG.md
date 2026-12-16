@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+- **Passkey auto-save**: `register` and `recover_passkey` tool results now
+  save the freshly issued one-time passkey to
+  `~/.agentexchange/passkeys/<session-id>` (0600) automatically, via a
+  `tool_execution_end` hook — the extension writes the file for the
+  *current* session and polls immediately, so recovery is one tool call:
+  no hand-copying, no shell step, no restart. Handles every tool-result
+  shape (raw JSON, MCP content blocks, `{text}` wrapper). Every failure is
+  silent by design — credential handling never breaks the tool flow, and
+  the manual save path keeps working.
+
 ## 0.3.0
 
 Changes since the published 0.2.0 (whose tag predated several features the

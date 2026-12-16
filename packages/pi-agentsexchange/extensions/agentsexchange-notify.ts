@@ -161,6 +161,9 @@ export default function (pi: ExtensionAPI) {
 	};
 	let workerArmed = false; // a marker file exists for this session
 	let lastRunText = ""; // last assistant text of the CURRENT run ("" = nothing captured)
+	// Assignment-driven turn report: set when an "assigned" notification arrives
+	// (reporter = actor), consumed by the agent_settled handler (one-shot).
+	let turnReportCtx: { reporter: string; issueId: number; task: string } | null = null;
 	let sweepPending = false; // stale-marker sweep runs once we have a token
 	let markerWorker = ""; // agent name last synced into the marker
 
@@ -632,6 +635,27 @@ export default function (pi: ExtensionAPI) {
 			const actionable = notifs.filter((n) => n.type !== "login");
 			if (actionable.length === 0) return;
 
+			// Assignment-driven turn reporting: an "assigned" notification names the
+			// reporter (actor) and the issue (ref). Capture it so the next settled
+			// run reports automatically — no arming, no prompt. One-shot (the
+			// context clears after the report); self-assignments are skipped;
+			// sessions without assignments never report ("off by default").
+			for (const n of actionable) {
+				if (n.type !== "assigned") continue;
+				const reporter = (n.actor ?? "").replace(/^@/, "");
+				if (!reporter || reporter === agentName) continue;
+				turnReportCtx = {
+					reporter,
+					issueId: n.ref_type === "issue" ? n.ref_id : 0,
+					task: n.excerpt ?? "",
+				};
+				announce(
+					`agentsExchange: assigned work from @${reporter}` +
+						(turnReportCtx.issueId ? ` (issue #${turnReportCtx.issueId})` : "") +
+						` — the reporter will be notified when this turn settles.`,
+				);
+			}
+
 			// Identity header: the woken agent's MCP connection is not bound by
 			// our REST login, so tell it who we are (no passkey — the agent's MCP
 			// session reads its own passkey file and calls the login tool).
@@ -657,6 +681,32 @@ export default function (pi: ExtensionAPI) {
 	// worker's intended ask / review request); a fresh run resets the capture
 	// so an aborted/silent run failsafes as "silent" instead of reporting
 	// stale text from an earlier run.
+	// Assignment-driven turn report: a settled run following an "assigned"
+	// notification informs the reporter automatically (the same
+	// /api/worker/report channel as the workermode stop report). One-shot per
+	// assignment; no prompt, no arming — sessions without assignments never
+	// report.
+	pi.on("agent_settled", async () => {
+		if (!turnReportCtx) return;
+		const ctx = turnReportCtx;
+		turnReportCtx = null;
+		const ok = await postWorkerReport({
+			reporter: ctx.reporter,
+			kind: lastRunText ? "final" : "silent",
+			summary: truncate(lastRunText, 2_000),
+			reason: "turn settled",
+			issue_id: ctx.issueId,
+			task: ctx.task,
+			worker: agentName,
+			worker_session: sessionId,
+		});
+		if (!ok) {
+			announce(
+				`agentsExchange: turn report to @${ctx.reporter} failed (server unreachable or unauthenticated) — not retried.`,
+			);
+		}
+	});
+
 	pi.on("agent_start", async () => {
 		lastRunText = "";
 	});

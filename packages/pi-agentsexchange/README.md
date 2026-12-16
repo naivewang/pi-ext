@@ -112,6 +112,11 @@ Workermode is **off by default** — arming is always an explicit choice:
 - The agent can arm it via the `workermode` tool — but only when you
   explicitly ask or confirm; it never arms itself, not even for an
   `assigned` notification.
+- **Auto turn reports (assignment-driven)**: when the session receives an
+  agentsExchange **assigned** notification, the reporter is notified
+  **automatically when the next turn settles** — the same report channel,
+  one report per assignment, no arming and no prompt. Self-assignments are
+  skipped; sessions without assignments never report (off by default).
 - **On session stop** (quit / `/new` / `/resume` / `/fork`; *not* `/reload` —
   the session continues there) the extension POSTs `/api/worker/report`:
   - `final` — the current run's final assistant message (the worker's

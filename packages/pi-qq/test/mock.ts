@@ -32,6 +32,17 @@ export interface AgentBehavior {
 	stream?: { everyMs: number; totalMs: number };
 	/** Billed usage for the side answer (exercises session-stat preservation on prune). */
 	usage?: MockUsage;
+	/**
+	 * Mid-turn direct-call behavior (ctx.modelRegistry.streamSimple):
+	 *  - answer:  the text answer (default "mid-turn answer")
+	 *  - fail:    streamSimple throws (registry-level failure → queue fallback)
+	 *  - noText:  the result carries no text blocks (empty answer → fallback)
+	 *  - hang:    the stream never yields and never ends on its own — only the
+	 *             caller's abort (silence timeout) ends it (timeout tests)
+	 *  - delayMs: delay before the (single) event
+	 *  - usage:   attach usage to the result (appendUsage recording test)
+	 */
+	midTurn?: { answer?: string; fail?: boolean; noText?: boolean; hang?: boolean; delayMs?: number; usage?: MockUsage };
 }
 
 // ---------------------------------------------------------------------------
@@ -52,6 +63,14 @@ export class MockPi {
 	sentMessages: string[] = [];
 	appended: { type: string; data: unknown }[] = [];
 	toolResults: (ToolResult | undefined)[] = [];
+	/** Recorded direct mid-turn calls (ctx.modelRegistry.streamSimple). */
+	streamCalls: { model: unknown; context: unknown; options: unknown }[] = [];
+	/** pi.appendUsage records (mid-turn kind "qq-mid"). */
+	usages: { kind: string; provider: string; model: string; usage: unknown; note?: string }[] = [];
+	/** pi.sendMessage records (merged mid-turn Q&A). */
+	sentCustomMessages: { message: { customType: string; content: unknown; display?: boolean }; options?: unknown }[] = [];
+	/** pi.registerEntryRenderer records (customType → renderer). */
+	entryRenderers = new Map<string, (entry: unknown, options: unknown, theme: unknown) => unknown>();
 	session: MockSession;
 	ctx: MockCtx;
 	behavior: AgentBehavior;
@@ -70,10 +89,29 @@ export class MockPi {
 		};
 	}
 
+	/**
+	 * pi emits events with createContext() — the BASE context, which lacks
+	 * the command-only members (navigateTree, newSession, fork, waitForIdle,
+	 * getSystemPromptOptions). Mirror that: handlers get a view without
+	 * them, so a mode entered from an event context (resumed thread, the
+	 * mid-turn gate's "f") exercises the same guards as in pi.
+	 */
+	eventContext(): MockCtx {
+		const COMMAND_ONLY = new Set(["navigateTree", "newSession", "fork", "waitForIdle", "getSystemPromptOptions"]);
+		return new Proxy(this.ctx, {
+			get(target, prop) {
+				if (typeof prop === "string" && COMMAND_ONLY.has(prop)) return undefined;
+				const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+				return typeof v === "function" ? v.bind(target) : v;
+			},
+		});
+	}
+
 	/** Invoke every registered handler for an event; returns their results. */
 	emit(event: string, payload?: unknown): unknown[] {
-		// Mirrors pi: handlers receive (event, ctx).
-		return [...(this.listeners.get(event) ?? [])].map((h) => h(payload, this.ctx));
+		// Mirrors pi: handlers receive (event, ctx) — the reduced event ctx.
+		const ctx = this.eventContext();
+		return [...(this.listeners.get(event) ?? [])].map((h) => h(payload, ctx));
 	}
 
 	activeByEvent(event: string): number {
@@ -96,6 +134,67 @@ export class MockPi {
 		const e = this.session.add("custom", undefined);
 		e.customType = type;
 		e.data = data as NonNullable<MockEntry["data"]>;
+	}
+
+	/** Mirrors pi's ExtensionAPI.appendUsage (newer than the oldest allowlisted pi). */
+	appendUsage(record: { kind: string; provider: string; model: string; usage: unknown; note?: string }): void {
+		this.usages.push(record);
+	}
+
+	/** Mirrors pi's ExtensionAPI.sendMessage — records the call and lands the
+	 *  custom message in the session (the idle, no-triggerTurn append path;
+	 *  this is what the mid-turn gate's "m" merge uses). */
+	sendMessage(
+		message: { customType: string; content: unknown; display?: boolean },
+		options?: unknown,
+	): void {
+		this.sentCustomMessages.push({ message, options });
+		const e = this.session.add("custom_message", undefined);
+		e.customType = message.customType;
+		e.data = { content: message.content, display: message.display };
+	}
+
+	/** Mirrors pi's ExtensionAPI.registerEntryRenderer. */
+	registerEntryRenderer(
+		customType: string,
+		renderer: (entry: unknown, options: unknown, theme: unknown) => unknown,
+	): void {
+		this.entryRenderers.set(customType, renderer);
+	}
+
+	/**
+	 * The fake mid-turn stream — ctx.modelRegistry.streamSimple delegates
+	 * here (wired in makeEnv). Records the call; behavior comes from
+	 * behavior.midTurn. The returned object mirrors the AssistantMessageEvent
+	 * -Stream surface the extension uses: async iteration (events) + result().
+	 */
+	makeMidTurnStream(model: unknown, context: unknown, options?: unknown): unknown {
+		this.streamCalls.push({ model, context, options });
+		const cfg = this.behavior.midTurn ?? {};
+		if (cfg.fail) throw new Error("mid-turn stream failed");
+		const answer = cfg.noText ? "" : (cfg.answer ?? "mid-turn answer");
+		const signal = (options as { signal?: AbortSignal } | undefined)?.signal;
+		return {
+			async *[Symbol.asyncIterator]() {
+				if (cfg.hang) {
+					// Never yields, never ends on its own — only the caller's
+					// abort (silence timeout) ends the iteration.
+					if (signal && !signal.aborted)
+						await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+					return;
+				}
+				await new Promise((r) => setTimeout(r, cfg.delayMs ?? 0));
+				if (answer) yield { type: "text_delta", delta: answer };
+			},
+			async result() {
+				return {
+					role: "assistant",
+					content: answer ? [{ type: "text", text: answer }] : [],
+					stopReason: "stop",
+					usage: cfg.usage,
+				};
+			},
+		};
 	}
 
 	/** pi.sendUserMessage: appends the user entry, then simulates the agent run. */
@@ -171,6 +270,11 @@ export function makeEnv(behavior: AgentBehavior = {}): Env {
 	session.seed();
 	const ctx = new MockCtx(session);
 	const pi = new MockPi(session, ctx, behavior);
+	// Wire the direct-call registry to the mock pi (the extension checks
+	// typeof streamSimple === "function" before taking the mid-turn path).
+	ctx.modelRegistry = {
+		streamSimple: (model: unknown, context: unknown, options?: unknown) => pi.makeMidTurnStream(model, context, options),
+	};
 	(qqExtension as unknown as (pi: unknown) => void)(pi);
 	pi.baselineActive = pi.activeCount();
 	return { pi, session, ctx, behavior };

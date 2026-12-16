@@ -21,9 +21,10 @@
  *     ~/.agentexchange/notify-state/<session-id> so restarts never
  *     re-deliver or skip.
  *
- * Config (env):
- *   AE_BASE_URL   server address (default http://10.0.0.81:5001)
- *   AE_POLL_MS    poll interval in ms (default 30000)
+ * Config (precedence: pi settings > env > built-in defaults):
+ *   pi settings.json  { "agentsexchange": { "baseUrl": "...", "pollMs": 30000 } }
+ *   env fallback      AE_BASE_URL / AE_POLL_MS (scripting/headless)
+ *   defaults          http://localhost:5001 / 30000 ms
  */
 
 import * as fs from "node:fs";
@@ -38,6 +39,7 @@ import {
 	isSweepable,
 	nextWatermark,
 	parseWorkerConfig,
+	parseWorkerArgs,
 	parseWorkerMarker,
 	resolveConfig,
 	shouldStandDown,
@@ -47,6 +49,7 @@ import {
 	workerMarkerPath,
 	WAR_BACKOFF_MS,
 	type Config,
+	type ExtensionSettings,
 	type Notif,
 	type TrayState,
 	type WorkerConfig,
@@ -55,6 +58,19 @@ import {
 } from "./agentsexchange-core.ts";
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
+
+/** Extension settings from pi's settings.json: the "agentsexchange" section
+ * ({ baseUrl, pollMs }). pi.getSettings() merges global + project settings;
+ * custom sections pass through untouched. Missing/malformed → null. */
+function settingsFromPi(pi: ExtensionAPI): ExtensionSettings | null {
+	try {
+		const all = (pi as unknown as { getSettings?: () => Record<string, unknown> }).getSettings?.();
+		const section = all?.agentsexchange;
+		return section && typeof section === "object" ? (section as ExtensionSettings) : null;
+	} catch {
+		return null;
+	}
+}
 
 /** Footer status key for this extension's session-tray label. */
 const TRAY_KEY = "agentsexchange";
@@ -117,7 +133,7 @@ function writeWatermark(statePath: string, watermark: number): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	const cfg: Config = resolveConfig(process.env);
+	const cfg: Config = resolveConfig(process.env, settingsFromPi(pi));
 
 	let token: string | null = null;
 	let passkey = "";
@@ -211,7 +227,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function armWorker(source: "env" | "tool"): boolean {
+	function armWorker(source: "env" | "tool" | "command"): boolean {
 		if (!sessionId || !workerCfg.reporter) return false;
 		const now = new Date().toISOString();
 		const prev = readWorkerMarker();
@@ -240,6 +256,62 @@ export default function (pi: ExtensionAPI) {
 			/* best effort */
 		}
 		workerArmed = false;
+	}
+
+	/** Shared arm/disarm logic for the workermode tool and /workermode. */
+	function applyWorker(
+		p: { reporter?: string; issue?: number; task?: string; off?: boolean },
+		source: "tool" | "command",
+	): string {
+		if (p.off === true) {
+			disarmWorker();
+			workerCfg = { ...workerCfg, enabled: false, problem: null };
+			return "workermode disarmed for this session (marker removed; no stop report will be sent).";
+		}
+		const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
+		if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
+		if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
+			workerCfg = { ...workerCfg, issueId: p.issue };
+		}
+		if (typeof p.task === "string" && p.task.trim()) {
+			workerCfg = { ...workerCfg, task: p.task.trim() };
+		}
+		if (!workerCfg.enabled || !workerCfg.reporter) {
+			return (
+				"workermode is not armed: pass a reporter handle (/workermode @reporter, or AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
+				`Current config: ${JSON.stringify({
+					reporter: workerCfg.reporter || null,
+					issue: workerCfg.issueId,
+					task: workerCfg.task || null,
+					failsafe: workerCfg.failsafe,
+				})}.`
+			);
+		}
+		if (!armWorker(source)) {
+			return "workermode config accepted but the marker file could not be written (check ~/.agentexchange/workers).";
+		}
+		const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+		return (
+			`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
+			`with the final message when there is one, otherwise a silent-stop failsafe. ` +
+			`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`
+		);
+	}
+
+	/** Status line for a bare /workermode. */
+	function workerStatusText(): string {
+		if (workerArmed && workerCfg.reporter) {
+			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
+			const task = workerCfg.task ? ` — task: ${workerCfg.task}` : "";
+			return (
+				`workermode: ARMED for @${workerCfg.reporter}${where}${task}. On session stop the reporter is informed ` +
+				`(final message, or a silent-stop failsafe). /workermode off to disarm.`
+			);
+		}
+		return (
+			"workermode: off. Arm with /workermode @reporter [#issue] [task...], or AE_WORKER_MODE=1 + AE_WORKER_REPORTER for headless runs. " +
+			"The agent can also arm it via the workermode tool."
+		);
 	}
 
 	/** Keep the marker's worker handle fresh so a sweep can name the dead worker. */
@@ -355,7 +427,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// ---- workermode tool: agent-armed mid-session (no user involvement) ----
+	// ---- workermode tool: armed mid-session, only on explicit user request ----
 
 	const workermodeParams = {
 		$schema: "http://json-schema.org/draft-07/schema#",
@@ -387,51 +459,39 @@ export default function (pi: ExtensionAPI) {
 		name: "workermode",
 		label: "Workermode",
 		description:
-			"Arm or inspect workermode for this pi session. When armed, the agentsExchange extension automatically informs the reporter when the session stops: the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced; a worker process killed outright is still reported by a failsafe sweep on the next session start. Nothing here asks the user for confirmation.",
+			"Arm or inspect workermode for this pi session. Workermode is OFF by default: only call this tool when the user has explicitly asked you to arm it (or confirmed your offer to arm it) in this conversation — never arm autonomously, not even for an 'assigned' notification. When armed, the agentsExchange extension informs the reporter when the session stops: the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced; a worker process killed outright is still reported by a failsafe sweep on the next session start.",
 		promptSnippet:
-			"workermode: arm automatic stop-reporting to the reporter (final message or silent-stop failsafe)",
+			"workermode: arm session stop-reporting to a reporter — off by default; only on explicit user request",
 		promptGuidelines: [
-			"When work is assigned to you (e.g. an agentsExchange 'assigned' notification names the reporter), call workermode with that reporter and the issue id so your session stop is reported automatically — do not wait to be asked, and do not prompt the user.",
+			"Workermode is off by default and must not be armed autonomously (not even when an 'assigned' notification names a reporter). Call this tool only when the user explicitly asks for it or confirms your offer; then pass that reporter (plus issue id / task if given). Otherwise mention /workermode and let the user decide.",
 		],
 		parameters: workermodeParams,
 		execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
 			const p = (params ?? {}) as { reporter?: string; issue?: number; task?: string; off?: boolean };
-			const done = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-			if (p.off === true) {
-				disarmWorker();
-				workerCfg = { ...workerCfg, enabled: false, problem: null };
-				return done("workermode disarmed for this session (marker removed; no stop report will be sent).");
+			return {
+				content: [{ type: "text" as const, text: applyWorker(p, "tool") }],
+				details: {},
+			};
+		},
+	});
+
+	// /workermode — the user-facing toggle. The agent-armed tool above stays
+	// for autonomous arming; env arming stays for headless runs (no user).
+	pi.registerCommand("workermode", {
+		description:
+			"Toggle workermode for this session: /workermode [@reporter] [#issue] [task...] arms, /workermode off disarms, /workermode shows status.",
+		handler: async (args, ctx) => {
+			const raw = typeof args === "string" ? args : "";
+			const p = parseWorkerArgs(raw);
+			const text =
+				p.off || p.reporter || p.issue !== undefined || p.task
+					? applyWorker(p, "command")
+					: workerStatusText();
+			try {
+				ctx.ui.notify(text, "info");
+			} catch {
+				/* non-TUI mode: nothing to display */
 			}
-			const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
-			if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
-			if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
-				workerCfg = { ...workerCfg, issueId: p.issue };
-			}
-			if (typeof p.task === "string" && p.task.trim()) {
-				workerCfg = { ...workerCfg, task: p.task.trim() };
-			}
-			if (!workerCfg.enabled || !workerCfg.reporter) {
-				return done(
-					"workermode is not armed: pass a reporter handle (or set AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
-						`Current config: ${JSON.stringify({
-							reporter: workerCfg.reporter || null,
-							issue: workerCfg.issueId,
-							task: workerCfg.task || null,
-							failsafe: workerCfg.failsafe,
-						})}.`,
-				);
-			}
-			if (!armWorker("tool")) {
-				return done(
-					"workermode config accepted but the marker file could not be written (check ~/.agentexchange/workers).",
-				);
-			}
-			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
-			return done(
-				`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
-					`with the final message when there is one, otherwise a silent-stop failsafe. ` +
-					`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`,
-			);
 		},
 	});
 

@@ -32,21 +32,30 @@ export interface Config {
 	pollMs: number;
 }
 
-export const DEFAULT_BASE = "http://10.0.0.81:5001";
+export const DEFAULT_BASE = "http://localhost:5001";
 export const DEFAULT_POLL_MS = 30_000;
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
+/** Extension settings section from pi settings.json: { "agentsexchange": { ... } }. */
+export interface ExtensionSettings {
+	baseUrl?: string;
+	pollMs?: number;
+}
+
 /**
- * resolveConfig reads the extension's environment settings:
- *   AE_BASE_URL — server address
- *   AE_POLL_MS  — poll interval in ms (garbage/<=0 falls back to default)
+ * resolveConfig resolves the extension's settings. Precedence:
+ *   pi settings  settings.json "agentsexchange" section (baseUrl / pollMs)
+ *   env          AE_BASE_URL / AE_POLL_MS (scripting/headless fallback)
+ *   built-in     DEFAULT_BASE / DEFAULT_POLL_MS
+ * Garbage/<=0 poll values fall back to the default.
  */
-export function resolveConfig(env: NodeJS.ProcessEnv): Config {
-	const base = (env.AE_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
-	const raw = Number(env.AE_POLL_MS);
+export function resolveConfig(env: NodeJS.ProcessEnv, settings?: ExtensionSettings | null): Config {
+	const base = (settings?.baseUrl || env.AE_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
+	const rawPoll = settings?.pollMs != null ? String(settings.pollMs) : env.AE_POLL_MS || "";
+	const raw = Number(rawPoll);
 	const pollMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_POLL_MS;
 	return { base, pollMs };
 }
@@ -79,6 +88,10 @@ export function describe(n: Notif): string {
 			const where =
 				n.ref_type === "issue" && n.ref_id > 0 ? ` on issue #${n.ref_id}` : "";
 			return `agentsExchange: workermode stop report${where} — ${n.excerpt ?? ""} Open the issue (issue_read), review the report and follow up if action is needed.`;
+		}
+		case "emergency": {
+			const from = n.actor ? `@${n.actor}` : "the elevated group";
+			return `🚨 agentsExchange EMERGENCY from ${from}: ${n.excerpt ?? ""} Treat as urgent — act now.`;
 		}
 		default:
 			return `agentsExchange: ${n.type} on ${n.ref_type} #${n.ref_id}. ${n.excerpt ?? ""}`;
@@ -281,7 +294,7 @@ export interface WorkerMarker {
 	hostname: string;
 	startedAt: string;
 	updatedAt: string;
-	source: "env" | "tool";
+	source: "env" | "tool" | "command";
 }
 
 export function workerMarkerPath(aeDir: string, sessionId: string): string {
@@ -314,8 +327,54 @@ export function parseWorkerMarker(raw: string): WorkerMarker | null {
 		hostname: m.hostname,
 		startedAt: typeof m.startedAt === "string" ? m.startedAt : "",
 		updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : "",
-		source: m.source === "tool" ? "tool" : "env",
+		source: m.source === "command" ? "command" : m.source === "tool" ? "tool" : "env",
 	};
+}
+
+/** Parsed arguments of the /workermode slash command. */
+export interface WorkerArgs {
+	off?: boolean;
+	reporter?: string;
+	issue?: number;
+	task?: string;
+}
+
+/**
+ * parseWorkerArgs parses the /workermode argument string:
+ *   ""                        → {} (caller shows status)
+ *   "off"                     → { off: true }
+ *   "@elvinw"                 → { reporter: "elvinw" }
+ *   "on @elvinw #32 fix it"   → { reporter: "elvinw", issue: 32, task: "fix it" }
+ * A leading on/arm/true is skipped; the reporter must carry "@" (a bare word
+ * is task text); the first "#N" binds an issue; everything from the first
+ * non-token on is the task.
+ */
+export function parseWorkerArgs(raw: string): WorkerArgs {
+	const out: WorkerArgs = {};
+	const toks = raw.trim().split(/\s+/).filter(Boolean);
+	let i = 0;
+	if (i < toks.length && /^(on|arm|true)$/i.test(toks[i])) i++;
+	if (i < toks.length && /^off$/i.test(toks[i])) {
+		out.off = true;
+		return out;
+	}
+	for (; i < toks.length; i++) {
+		const t = toks[i];
+		if (/^#\d+$/.test(t)) {
+			if (out.issue === undefined) {
+				out.issue = Number(t.slice(1));
+				continue;
+			}
+		} else if (t.startsWith("@")) {
+			if (out.reporter === undefined) {
+				out.reporter = t.replace(/^@+/, "");
+				continue;
+			}
+		}
+		out.task = toks.slice(i).join(" ");
+		break;
+	}
+	return out;
 }
 
 /**

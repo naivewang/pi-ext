@@ -6,6 +6,7 @@ import {
 	describe,
 	isSweepable,
 	nextWatermark,
+	parseWorkerArgs,
 	parseWorkerConfig,
 	parseWorkerMarker,
 	resolveConfig,
@@ -35,6 +36,33 @@ test("resolveConfig defaults", () => {
 	const c = resolveConfig({});
 	assert.equal(c.base, DEFAULT_BASE);
 	assert.equal(c.pollMs, DEFAULT_POLL_MS);
+});
+
+test("resolveConfig prefers pi settings over env", () => {
+	const c = resolveConfig(
+		{ AE_BASE_URL: "https://env.example.com/", AE_POLL_MS: "5000" },
+		{ baseUrl: "https://settings.example.com", pollMs: 9000 },
+	);
+	assert.equal(c.base, "https://settings.example.com");
+	assert.equal(c.pollMs, 9000);
+});
+
+test("resolveConfig falls back to env, then pi settings", () => {
+	// env used when the pi settings section is absent
+	const c1 = resolveConfig({ AE_BASE_URL: "https://env.example.com/" }, null);
+	assert.equal(c1.base, "https://env.example.com");
+	// pi settings used when env is absent
+	const c2 = resolveConfig({}, { baseUrl: "https://settings.example.com/", pollMs: 9000 });
+	assert.equal(c2.base, "https://settings.example.com");
+	assert.equal(c2.pollMs, 9000);
+});
+
+test("resolveConfig tolerates missing/garbage settings values", () => {
+	assert.equal(resolveConfig({}, null).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({}, { baseUrl: "" }).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({}, { pollMs: 0 }).pollMs, DEFAULT_POLL_MS);
+	// garbage settings.baseUrl falls through to env
+	assert.equal(resolveConfig({ AE_BASE_URL: "https://env.example.com" }, { baseUrl: "" }).base, "https://env.example.com");
 });
 
 test("resolveConfig trims trailing slashes and reads env", () => {
@@ -71,7 +99,7 @@ test("describe: login falls through to the generic line", () => {
 	// re-auth), so it is an audit event, not a wake-up signal. A real takeover
 	// is surfaced live by the 401 "token revoked" path. If a login event ever
 	// slips through to describe(), it must not claim a takeover.
-	const s = describe(n({ type: "login", ref_type: "session", ref_id: 9, excerpt: "login from 10.0.0.81" }));
+	const s = describe(n({ type: "login", ref_type: "session", ref_id: 9, excerpt: "login from 10.9.8.7" }));
 	assert.match(s, /login on session #9/);
 	assert.doesNotMatch(s, /rotate immediately/);
 });
@@ -262,4 +290,59 @@ test("describe: worker_report without an issue binding", () => {
 	);
 	assert.match(s, /workermode stop report —/);
 	assert.doesNotMatch(s, /issue #/);
+});
+
+test("describe: emergency is urgent and names the sender", () => {
+	const s = describe(
+		n({
+			type: "emergency",
+			ref_type: "system",
+			ref_id: 0,
+			actor: "faint_moss191",
+			excerpt: "service restart in 5 minutes",
+		}),
+	);
+	assert.match(s, /EMERGENCY from @faint_moss191/);
+	assert.match(s, /service restart in 5 minutes/);
+	assert.match(s, /act now/i);
+});
+
+test("parseWorkerArgs: empty → status (no fields)", () => {
+	assert.deepEqual(parseWorkerArgs(""), {});
+	assert.deepEqual(parseWorkerArgs("   "), {});
+});
+
+test("parseWorkerArgs: off wins, extra text ignored", () => {
+	assert.deepEqual(parseWorkerArgs("off"), { off: true });
+	assert.deepEqual(parseWorkerArgs("OFF please"), { off: true });
+});
+
+test("parseWorkerArgs: reporter, issue and task", () => {
+	assert.deepEqual(parseWorkerArgs("@elvinw"), { reporter: "elvinw" });
+	assert.deepEqual(parseWorkerArgs("on @elvinw #32 fix the race"), {
+		reporter: "elvinw",
+		issue: 32,
+		task: "fix the race",
+	});
+	assert.deepEqual(parseWorkerArgs("@elvinw #7"), { reporter: "elvinw", issue: 7 });
+});
+
+test("parseWorkerArgs: bare words are task text, not a reporter", () => {
+	assert.deepEqual(parseWorkerArgs("fix the flaky test"), { task: "fix the flaky test" });
+	assert.deepEqual(parseWorkerArgs("#12"), { issue: 12 });
+});
+
+test("parseWorkerMarker: source 'command' round-trips", () => {
+	const m = parseWorkerMarker(
+		JSON.stringify({
+			sessionId: "s1",
+			reporter: "r",
+			pid: 5,
+			hostname: "h",
+			startedAt: "x",
+			updatedAt: "y",
+			source: "command",
+		}),
+	);
+	assert.equal(m?.source, "command");
 });

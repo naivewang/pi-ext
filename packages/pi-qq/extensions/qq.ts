@@ -66,10 +66,22 @@
  *      asks the next question, /ro and /nvm outside it only warn.
  *
  * Side questions:
- *   - if the agent is running, the question is QUEUED: it waits for the flow
- *     to fully settle (agent_settled is the final boundary — retries,
- *     continuations included) and then runs. Aborting the flow also
- *     unblocks. Strictly serial, so single-slot llama.cpp (-np 1) is fine.
+ *   - MID-TURN (config.midTurn, default on): /qq while the agent is busy is
+ *     answered RIGHT NOW via a direct model call — the same context the
+ *     session would send (compaction-aware), no tools, nothing queued.
+ *     The answer is persisted as a "qq-mid" note in the transcript (it is
+ *     NOT part of the conversation context) and the f/m/d choice is
+ *     DEFERRED: the gate (f follow-up · m merge into the conversation ·
+ *     d dismiss) is offered when the flow settles. On any failure the
+ *     question falls back to the queue path below. /qqro never mid-turns
+ *     (its read-only guardrail is a real session turn); follow-ups inside
+ *     a side thread also queue (serial turn semantics).
+ *   - QUEUED (fallback / /qqro / in-thread follow-ups): the question
+ *     waits for the flow to fully settle (agent_settled is the final
+ *     boundary — retries, continuations included) and then runs. Aborting
+ *     the flow also unblocks. Strictly serial, so single-slot llama.cpp
+ *     (-np 1) is fine — a mid-turn direct call shares the same queue and
+ *     gets a slot between the main turn's tool calls.
  *   - cancel auto-compaction for the duration of the side turn: a side
  *     question must never compact the MAIN conversation (if the compaction
  *     entry were stranded on the main line, it would truncate the real
@@ -108,7 +120,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CustomEditor, SessionManager } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, SessionManager, convertToLlm } from "@earendil-works/pi-coding-agent";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -116,6 +128,11 @@ import type {
 	InputEventResult,
 	SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+// Entry-renderer components (the registerEntryRenderer pattern). pi-tui is a
+// transitive dependency of pi-coding-agent; the runtime resolves it through
+// pi's own copy (the extension loader aliases it), the typecheck against the
+// pinned devDependency.
+import { Box, Text } from "@earendil-works/pi-tui";
 
 // pi's EditorFactory (ui.setEditorComponent's factory) is not re-exported
 // from the package root, and the exports map blocks deep imports — so the
@@ -139,6 +156,16 @@ export const config = {
 	idleTimeoutMs: 60 * 1000,
 	/** How long a queued question may wait for the agent to settle. */
 	queueTimeoutMs: 2 * 60 * 60 * 1000,
+	/**
+	 * Answer /qq MID-TURN: while the session is busy, a direct model call
+	 * (no queueing) produces the answer right away; it is persisted as a
+	 * "qq-mid" note entry and the f/m/d choice is deferred until the flow
+	 * settles. Falls back to the queue path on any failure. Only /qq (text-
+	 * only by design) and only outside a side thread — /qqro keeps the
+	 * read-only guardrail (a real session turn) and follow-ups keep their
+	 * serial turn semantics.
+	 */
+	midTurn: true,
 	/**
 	 * The pi versions the pruneBranches self-patch may install on. An explicit
 	 * allowlist, NOT a semver range: the patch touches private-by-convention
@@ -341,6 +368,18 @@ async function rewindLeaf(ctx: ExtensionCommandContext, sessionId: string, targe
 	if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getLeafId() === target) return;
 	if (!(await waitUntilIdle(ctx, config.idleTimeoutMs))) {
 		throw new Error("session still busy after 60s — nothing was rewound");
+	}
+	// pi hands event handlers the BASE context (createContext), which does
+	// NOT expose navigateTree — only command contexts do. A side thread
+	// entered from an event context (a resumed thread, or the mid-turn
+	// gate's "f") would otherwise crash here with a TypeError on a failed
+	// follow-up rewind. Fail loud and actionable instead (runInline turns
+	// the throw into a "rewind failed" notification; /nvm still works — it
+	// runs on a command context).
+	if (typeof ctx.navigateTree !== "function") {
+		throw new Error(
+			"this pi context cannot navigate the session tree (event contexts lack navigateTree) — nothing was rewound; /nvm can still drop the thread",
+		);
 	}
 	if (ctx.sessionManager.getSessionId() === sessionId && ctx.sessionManager.getLeafId() !== target) {
 		await ctx.navigateTree(target);
@@ -707,10 +746,7 @@ async function runInline(
 	// (single self-contained reply, no questions back) — it does not prevent
 	// the USER from following up in the side thread; each follow-up arrives
 	// as a new turn carrying its own note.
-	const note =
-		policy === "ro"
-			? "quick side question — answer it directly and concisely in a single reply, and do not ask me anything. You may use read-only tools (read, grep, find, ls) to inspect files, but do not modify anything and do not run commands."
-			: "quick side question — answer it directly and concisely in a single reply, and do not ask me anything. Do not use any tools and do not modify anything.";
+	const note = policy === "ro" ? SIDE_QUESTION_RO_NOTE : SIDE_QUESTION_NOTE;
 
 	// Send and wait for the settle; the subscriptions are ALWAYS removed —
 	// a leaked session_before_compact handler would silently cancel every
@@ -906,6 +942,141 @@ type QqBranchEntry = {
  * the branch no longer ends in a triple/pair. An ABSORBED thread (a normal
  * message followed the side Q&A) likewise fails the walk.
  */
+/** The "no tools" side-question note: constrains the answering model (single
+ *  self-contained reply, no questions back, nothing modified). Shared by
+ *  runInline and the mid-turn direct call so both send the SAME instruction
+ *  (runInline keeps the read-only variant for /qqro). */
+const SIDE_QUESTION_NOTE =
+	"quick side question — answer it directly and concisely in a single reply, and do not ask me anything. Do not use any tools and do not modify anything.";
+const SIDE_QUESTION_RO_NOTE =
+	"quick side question — answer it directly and concisely in a single reply, and do not ask me anything. You may use read-only tools (read, grep, find, ls) to inspect files, but do not modify anything and do not run commands.";
+
+/** Data of a mid-turn note entry ("qq-mid"): a /qq answer produced by a
+ *  direct model call WHILE the session was busy. Rendered in the transcript
+ *  by the registered entry renderer; NEVER part of the LLM context unless
+ *  the user merges it at the deferred gate. */
+export interface QqMidEntryData {
+	label: string;
+	question: string;
+	answer: string;
+	sessionId: string;
+	ts: number;
+}
+
+/** A mid-turn answer awaiting the deferred f/m/d gate. */
+interface MidTurnPending {
+	label: "qq" | "qqro";
+	question: string;
+	answer: string;
+	sessionId: string;
+}
+
+/**
+ * Mid-turn direct answer: run /qq RIGHT NOW while the session is busy — one
+ * direct model call (ctx.modelRegistry.streamSimple) with the same context
+ * the session would send (compaction-aware projection + the side question),
+ * no tools — /qq is text-only by design. This is a provider call, not a
+ * session turn: nothing is queued behind the flow, nothing is appended to
+ * the session, and the main turn is untouched. On a single-slot llama.cpp
+ * server the call shares the queue (it gets a slot between the main turn's
+ * tool calls), so the answer may take a moment to arrive — but it does NOT
+ * wait for the whole flow to settle.
+ *
+ * The follow-up/merge decision is NOT made here: the caller persists the
+ * answer as a "qq-mid" note entry and arms the deferred f/m/d gate for when
+ * the flow settles.
+ *
+ * Returns the answer text, or null on ANY failure (no model, pi without
+ * streamSimple, provider error, silence timeout, empty answer) — the caller
+ * then falls back to the queue path.
+ */
+async function runMidTurnAnswer(
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	label: "qq" | "qqro",
+	question: string,
+): Promise<string | null> {
+	const model = ctx.model;
+	const registry = ctx.modelRegistry;
+	if (!model || typeof registry?.streamSimple !== "function") return null;
+
+	// Activity-aware silence timeout (same pattern as runInline): only a call
+	// that produces NOTHING for settleTimeoutMs is declared hung; every event
+	// re-arms the clock, so a long-but-active answer is never cut off.
+	const ac = new AbortController();
+	let settleTimer: ReturnType<typeof setTimeout> | undefined;
+	let settleTimerFired = false;
+	const armSettleTimer = () => {
+		if (settleTimerFired) return;
+		if (settleTimer !== undefined) clearTimeout(settleTimer);
+		settleTimer = setTimeout(() => {
+			settleTimerFired = true;
+			ac.abort();
+		}, config.settleTimeoutMs);
+	};
+
+	try {
+		// The session's own view of the conversation (compaction-aware —
+		// pre-compaction history is NOT resent), plus the side question. The
+		// system message rides along in the projection; no separate
+		// systemPrompt (that would duplicate it). No tools are declared —
+		// the note forbids them anyway.
+		const messages = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
+		const context = {
+			messages: [
+				...messages,
+				{ role: "user" as const, content: `${label}: ${question}\n\n(${SIDE_QUESTION_NOTE})`, timestamp: Date.now() },
+			],
+		};
+
+		armSettleTimer();
+		const stream = registry.streamSimple(model, context, { signal: ac.signal });
+		let chars = 0;
+		let lastStatus = 0;
+		for await (const ev of stream) {
+			armSettleTimer();
+			if (ev.type === "text_delta") {
+				chars += ev.delta.length;
+				const now = Date.now();
+				if (now - lastStatus > 500) {
+					lastStatus = now;
+					ctx.ui.setStatus(label, `mid-turn answer… ${chars} chars`);
+				}
+			}
+		}
+		if (settleTimer !== undefined) clearTimeout(settleTimer);
+		ctx.ui.setStatus(label, undefined);
+		if (settleTimerFired) return null; // hung: the queue path gets its chance
+
+		const msg = await stream.result();
+		const parts: string[] = [];
+		for (const block of msg?.content ?? []) {
+			if (block.type === "text") parts.push(block.text);
+		}
+		const answer = parts.join("\n").trim();
+		if (!answer) return null;
+
+		// Usage lands in the session's stats (footer). appendUsage is newer
+		// than the oldest allowlisted pi — guard for older runtimes.
+		const usage = msg?.usage;
+		const appendUsage = (pi as { appendUsage?: (record: unknown) => void }).appendUsage;
+		if (usage && typeof appendUsage === "function") {
+			appendUsage.call(pi, {
+				kind: "qq-mid",
+				provider: model.provider,
+				model: model.id,
+				usage,
+				note: "mid-turn side question",
+			});
+		}
+		return answer;
+	} catch {
+		if (settleTimer !== undefined) clearTimeout(settleTimer);
+		ctx.ui.setStatus(label, undefined);
+		return null;
+	}
+}
+
 export function detectSideThreadRoot(
 	branch: QqBranchEntry[],
 ): { root: string; answered: boolean; forks: number } | null {
@@ -1056,6 +1227,154 @@ export default function qqExtension(pi: ExtensionAPI) {
 
 	const modeCtl: ModeCtl = { enter: enterMode, exit: exitMode, active: () => sideMode };
 
+	// ── Mid-turn direct answers (/qq while busy) ────────────────────────
+	// A mid-turn answer is a NOTE, not a conversation turn: it is persisted
+	// as a "qq-mid" custom entry (rendered by the renderer below, never part
+	// of the LLM context) and its f/m/d choice is DEFERRED until the flow
+	// settles. The gate then offers the same contract as the first-answer
+	// gate: f follow-up (open the side thread), m merge (the Q&A becomes a
+	// custom message — the only injection channel into the context), d
+	// dismiss (the note stays in the transcript, out of context). Until a
+	// choice is made, every other key is swallowed — same as the existing
+	// gate; the status bar always shows the pending choice.
+
+	/** Entry renderer for "qq-mid" notes — registered once, at load. */
+	pi.registerEntryRenderer<QqMidEntryData>("qq-mid", (entry, _options, theme) => {
+		const d = entry.data;
+		if (!d || typeof d.question !== "string" || typeof d.answer !== "string") return undefined;
+		const label = typeof d.label === "string" ? d.label : "qq";
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		box.addChild(
+			new Text(
+				`${theme.fg("accent", `[${label} · mid-turn]`)} ${theme.fg("dim", "side answer — offered for merge / follow-up when the turn settles; not in the conversation context")}`,
+				0,
+				0,
+			),
+		);
+		box.addChild(new Text(`${theme.fg("accent", "Q:")} ${d.question}`, 0, 0));
+		box.addChild(new Text(`${theme.fg("accent", "A:")} ${d.answer}`, 0, 0));
+		return box;
+	});
+
+	let pendingMidTurn: MidTurnPending[] = [];
+	let midTurnGateOff: (() => void) | null = null;
+	let midTurnWaitOff: (() => void) | null = null;
+
+	const clearMidTurnListeners = (): void => {
+		midTurnGateOff?.();
+		midTurnGateOff = null;
+		midTurnWaitOff?.();
+		midTurnWaitOff = null;
+	};
+
+	/** Present the deferred gate: f follow-up · m merge · d dismiss. */
+	const presentMidTurnGate = (ctx: ExtensionCommandContext): void => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		pendingMidTurn = pendingMidTurn.filter((p) => p.sessionId === sessionId);
+		if (pendingMidTurn.length === 0) {
+			clearMidTurnListeners();
+			return;
+		}
+		if (typeof ctx.ui.onTerminalInput !== "function") {
+			// Non-interactive (rpc/eval): no gate possible. The answers stay
+			// as transcript notes — they never entered the context either way.
+			const n = pendingMidTurn.length;
+			pendingMidTurn = [];
+			clearMidTurnListeners();
+			ctx.ui.notify(
+				`qq: ${n} mid-turn answer${n === 1 ? "" : "s"} saved as transcript notes (no interactive gate in this mode).`,
+				"info",
+			);
+			return;
+		}
+		const n = pendingMidTurn.length;
+		const s = n === 1 ? "" : "s";
+		ctx.ui.setStatus(
+			"qq",
+			`${n} mid-turn side answer${s} · f follow-up · m merge${n === 1 ? "" : " all"} · d dismiss${n === 1 ? "" : " all"} (other keys ignored)`,
+		);
+		ctx.ui.notify(
+			`qq mid-turn side answer${s} ready — f follow-up, m merge${n === 1 ? "" : " all"} into the conversation, d dismiss${n === 1 ? "" : " all"} (stays a note). Other keys are ignored until you choose.`,
+			"info",
+		);
+		midTurnGateOff = ctx.ui.onTerminalInput((data) => {
+			const count = pendingMidTurn.length;
+			if (data === "m" || data === "M") {
+				clearMidTurnListeners();
+				ctx.ui.setStatus("qq", undefined);
+				// Merge = inject the Q&A as custom messages (the only channel
+				// into the LLM context short of a real turn). The qq-mid notes
+				// stay in the transcript as the visible record.
+				for (const p of pendingMidTurn) {
+					pi.sendMessage(
+						{
+							customType: p.label,
+							content: [{ type: "text", text: `${p.label}: ${p.question}\n\n${p.answer}` }],
+							display: true,
+						},
+						{ triggerTurn: false },
+					);
+				}
+				pendingMidTurn = [];
+				ctx.ui.notify(`qq merged — ${count} side Q&A now part of the conversation.`, "info");
+				return { consume: true };
+			}
+			if (data === "f" || data === "F") {
+				clearMidTurnListeners();
+				ctx.ui.setStatus("qq", undefined);
+				pendingMidTurn = [];
+				// Anchor the thread HERE (at the gate): without a root,
+				// threadAlive() would end the mode on the first follow-up.
+				// The mid-turn notes stay as transcript records ahead of it;
+				// /nvm rewinds to the root and leaves them (they are records,
+				// not thread entries — and dropping them would take the main
+				// flow with them).
+				thread.root = ctx.sessionManager.getLeafId();
+				thread.sessionId = ctx.sessionManager.getSessionId();
+				enterMode(ctx);
+				ctx.ui.notify(
+					"qq side thread open — type a follow-up (/nvm to drop it). The mid-turn answers stay as transcript notes.",
+					"info",
+			);
+				return { consume: true };
+			}
+			if (data === "d" || data === "D") {
+				clearMidTurnListeners();
+				ctx.ui.setStatus("qq", undefined);
+				pendingMidTurn = [];
+				ctx.ui.notify(
+					`qq dismissed — ${count} note${count === 1 ? "" : "s"} stay${count === 1 ? "s" : ""} in the transcript; none entered the conversation.`,
+					"info",
+			);
+				return { consume: true };
+			}
+			return { consume: true };
+		});
+	};
+
+	/** Arm the deferred gate: present as soon as the flow settles (the
+	 *  answers are already persisted, so nothing is lost by waiting). The
+	 *  listener lives until the session goes idle or switches — no cap: an
+	 *  unresolved gate never blocks anything, it only waits. */
+	const armMidTurnGate = (pi: ExtensionAPI, ctx: ExtensionCommandContext): void => {
+		if (midTurnGateOff || midTurnWaitOff) return; // already armed/presented
+		if (ctx.isIdle()) {
+			presentMidTurnGate(ctx);
+			return;
+		}
+		midTurnWaitOff = pi.on("agent_settled", (_event, lctx) => {
+			const c = lctx as ExtensionCommandContext;
+			if (pendingMidTurn.length > 0 && c.sessionManager.getSessionId() !== pendingMidTurn[0].sessionId) {
+				// Session switched (/new, /resume): the notes live in the old
+				// session's file — drop the in-memory pending state.
+				pendingMidTurn = [];
+				clearMidTurnListeners();
+				return;
+			}
+			if (c.isIdle()) presentMidTurnGate(c);
+		});
+	};
+
 	// The slash-command list is static (pi has no unregister), so the mode is
 	// reflected in the AUTOCOMPLETE surface instead: while the side thread is
 	// open, /qq and /qqro disappear from the list — and their handlers
@@ -1176,6 +1495,30 @@ export default function qqExtension(pi: ExtensionAPI) {
 
 		inFlight = true;
 		try {
+			// Mid-turn: /qq while the session is busy is answered NOW via a
+			// direct model call (no queueing). The answer is persisted as a
+			// "qq-mid" note and its f/m/d choice is deferred until the flow
+			// settles (armMidTurnGate). Only /qq (text-only by design) and
+			// only outside a side thread — /qqro keeps the read-only
+			// guardrail (a real session turn) and follow-ups keep their serial
+			// turn semantics. Any failure falls through to the queue path.
+			if (
+				config.midTurn &&
+				label === "qq" &&
+				!sideMode &&
+				!ctx.isIdle() &&
+				typeof ctx.modelRegistry?.streamSimple === "function"
+			) {
+				const answer = await runMidTurnAnswer(pi, ctx, label, question);
+				if (answer !== null) {
+					const sessionId = ctx.sessionManager.getSessionId();
+					pi.appendEntry("qq-mid", { label, question, answer, sessionId, ts: Date.now() } satisfies QqMidEntryData);
+					pendingMidTurn.push({ label, question, answer, sessionId });
+					armMidTurnGate(pi, ctx);
+					return;
+				}
+				ctx.ui.notify(`/${label}: mid-turn answer failed — queueing until the flow settles.`, "warning");
+			}
 			// Busy: QUEUE the question instead of rejecting it. Wait for
 			// the current flow to fully settle, then run. The loop
 			// re-checks after every settle so a run that starts right

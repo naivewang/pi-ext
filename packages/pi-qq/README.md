@@ -1,7 +1,9 @@
 # pi-qq — `/qq` quick side question
 
 Ask a one-off "by the way" question **without letting the Q&A enter the ongoing
-context** — the same idea as Claude Code's `/btw`.
+context** — the same idea as Claude Code's `/btw`. While the agent is busy,
+`/qq` answers **mid-turn** via a direct model call (no queueing) — the
+follow-up / merge choice is **deferred until the turn is done**.
 
 ## True deletion: dismissed threads are really gone
 
@@ -14,7 +16,8 @@ session file. Never overriding an existing method, and only when the running
 pi version is in the verified allowlist (`config.patchTargetPiVersions`,
 currently **1.1.0, 1.2.0 and 1.4.0** — the patch touches private-by-convention
 internals, so a version is added only after confirming `SessionManager` is
-byte-identical).
+byte-identical — currently **1.1.0–1.7.0, 1.9.0, 1.10.0 and the 1.5 line**
+(1.8.0 is deliberately excluded: never verified locally)).
 
 Dismiss and `/nvm` then drop the thread through a ladder — the first tier
 that works wins:
@@ -51,6 +54,32 @@ they discard one small failed question and must not churn session files.
 | `/merge` | Side thread **only**: keep **everything** — initial `/qq` + every follow-up + every sub-thread — as conversation. The side session becomes mainline, the mode ends, and the next message continues right after the last answer. |
 | `/nvm` | Side thread **only**: **never mind** — exit the mode and rewind the whole side session (initial `/qq` + follow-ups + sub-threads) to its first question, as if it never happened |
 
+**Mid-turn `/qq`** (config `midTurn`, on by default): while the agent is
+busy, a `/qq` is answered **right now** via a direct model call — the same
+context the session would send (compaction-aware projection + the question),
+no tools, nothing queued, the main turn untouched. The answer lands in the
+transcript as a **note** (rendered in place, *not* part of the conversation
+context) and the **f / m / d choice is deferred**: the gate appears when the
+flow settles —
+
+- **f** follow-up — opens the side thread, anchored at that point (plain text
+  becomes the next follow-up; the note stays ahead of the thread as a record)
+- **m** merge — the Q&A is injected into the conversation (a custom message —
+  the only context-injection channel short of a real turn) from now on it
+  rides along in later turns
+- **d** dismiss — the note stays in the transcript as a record; it never
+  entered the context (entries are append-only: it cannot be un-rendered,
+  but it cannot enter the conversation either)
+
+Any other key is swallowed until you choose (same contract as the
+first-answer gate; the status bar always shows the pending choice). Any
+failure — provider error, silence timeout, empty answer — falls back to the
+queue path below. `/qqro` never mid-turns (its read-only guardrail is a real
+session turn) and in-thread follow-ups keep the serial queue semantics. On a
+single-slot llama.cpp server (`-np 1`) the direct call shares the queue — it
+gets a slot between the main turn's tool calls, so the answer may take a
+moment, but it does **not** wait for the whole flow to settle.
+
 The side thread is visible everywhere:
 
 - **Input box**: while the thread is open, the editor's top border becomes a
@@ -86,6 +115,10 @@ you decide its fate.
 - **First answer** → a keypress gate: **f** open the side thread, **m** merge
   it into the conversation, **d** dismiss it. Any other key is ignored (the
   gate stays armed, so a stray press can't dismiss by accident).
+- **Mid-turn (busy)** → `/qq` runs a direct model call instead of queueing;
+  the answer is persisted as a `qq-mid` note entry (rendered in place, out of
+  context) and the f/m/d gate is **deferred until the flow settles** (see
+  above). Usage is recorded in the session stats like any other call.
 - **In the thread** → no keypress. Plain text is the next follow-up; `/ro`
   toggles policy, `/sub` starts a sub-thread, `/merge` keeps it all, `/nvm`
   drops it. A normal (non-`/qq`) message absorbs the thread — it can never be
@@ -114,9 +147,10 @@ the exchange never rides along in every later turn.
 pi install npm:@elvinw/pi-qq
 ```
 
-Works on any pi: on pi **1.1.0, 1.2.0 or 1.4.0**, dismissed threads are physically
-pruned from the session file (see above); on other pi versions the extension
-automatically degrades to the plain dead-branch behavior.
+Works on any pi: on the allowlisted versions (**1.1.0–1.7.0, 1.9.0, 1.10.0**
+and the 1.5 line), dismissed threads are physically pruned from the session
+file (see above); on other pi versions the extension automatically degrades
+to the plain dead-branch behavior.
 
 or from a local clone:
 
@@ -127,22 +161,24 @@ pi --extension ./packages/pi-qq
 or place this directory in `~/.pi/agent/extensions/` (personal) or
 `.pi/extensions/` (project), then `/reload`.
 
-No `npm install` is needed to *run* it: the only runtime import
-(`CustomEditor`, for the mode's input-box title) is provided by pi itself
-when it loads the extension.
+No `npm install` is needed to *run* it: the runtime imports (`CustomEditor`
+and `convertToLlm` from pi-coding-agent, `Box`/`Text` from pi-tui for the
+mid-turn note renderer) are provided by pi itself when it loads the
+extension. Mid-turn needs `modelRegistry.streamSimple` — verified on pi
+1.4.0+; on older pi the extension skips it silently and queues as before.
 
 ## Development
 
 ```bash
-npm install        # pulls the published pi-coding-agent 1.4.0 types + tsc
+npm install        # pulls the published pi-coding-agent + pi-tui 1.4.0 types + tsc
 npm run typecheck
-npm test           # 75 scenario tests (node:test, no extra deps)
+npm test           # 92 scenario tests (node:test, no extra deps)
 ```
 
-The `pi-coding-agent` dev-dependency is **exactly pinned** (no `^`) because
-the self-patch — and the tests around it — target a verified pi version
-(1.4.0, the newest in the allowlist); it also exists for local typechecking
-against the published API.
+The `pi-coding-agent` (and `pi-tui`) dev-dependencies are **exactly pinned**
+(no `^`) because the self-patch — and the tests around it — target a verified
+pi version (1.4.0, the oldest recently-verified allowlist entry); they also
+exist for local typechecking against the published API.
 `node_modules/` is git-ignored.
 
 ### Tests
@@ -180,6 +216,17 @@ needed). The scenario matrix covers:
 - **failures** — no answer, settle timeout, failed question mid-thread,
   stuck-busy rewind
 - **queue** — busy-on-call, re-settle loop, queue timeout, in-flight guard
+- **mid-turn** — direct call while busy (context = session projection +
+  question + note; nothing queued, nothing sent to the session), deferred
+  gate (presents at settle; status line; stray keys swallowed), f/m/d
+  semantics (merge injects a custom message with `triggerTurn: false`;
+  follow-up anchors the thread; dismiss keeps the note out of context),
+  accumulation of several questions into one gate, queue fallback (provider
+  failure, empty answer, silence timeout), usage recording (and a pi without
+  `appendUsage`), `/qqro` and in-thread follow-ups never mid-turn,
+  `config.midTurn` off, older pi without `streamSimple` queues silently,
+  session switch drops the pending state, non-interactive mode stores notes
+  without a gate, entry renderer registered and garbage-proof
 - **invariants** — zero leaked subscriptions on every path (including mode
   exit), compaction cancellation, tool guardrail (block/allow matrix),
   session swap, empty session, preflight warning
@@ -216,7 +263,16 @@ needed). The scenario matrix covers:
   streaming is dropped with a warning (strictly serial — one question at a
   time, single-slot llama.cpp safe).
 - Double `/qq`/`/qqro` is rejected while one is running or queued.
-- If the agent is running, the question is **queued** and runs automatically
-  when the flow settles (aborting the flow unblocks it). Still strictly
-  serial — compatible with single-slot llama.cpp (`-np 1`). A 2h wait cap
-  drops the question rather than wedging the command.
+- If the agent is running, `/qq` answers **mid-turn** via a direct model call
+  (note + deferred gate); on any failure it **queues** and runs when the flow
+  settles (aborting the flow unblocks it). `/qqro` and in-thread follow-ups
+  always queue. The queue is strictly serial — compatible with single-slot
+  llama.cpp (`-np 1`), where a mid-turn call shares the same queue and gets a
+  slot between the main turn's tool calls. A 2h wait cap drops a *queued*
+  question rather than wedging the command; a deferred mid-turn gate has no
+  cap (it only waits — it blocks nothing).
+- A mid-turn note **never** enters the LLM context unless you merge it. A
+  session switch before the gate drops the pending state (the note lives in
+  the old session's file); exiting pi mid-pending leaves the note as a
+  transcript record (the in-memory gate does not survive a restart — the
+  answer stays readable, merge/follow-up is simply no longer offered).

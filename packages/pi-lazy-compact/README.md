@@ -145,6 +145,47 @@ reply referencing just-spilled context. Three deterministic fixes:
 
 ---
 
+## 0.4.0 — post-fix: agent-initiated partial compaction
+
+The spill handles *threshold* compaction, but between two spills the context
+keeps growing — resolved turns (test output already read, sub-task finished,
+decision settled) pile up as dead weight. 0.4.0 adds a second, **agent-
+initiated** compaction: `context_postfix`.
+
+- **Window = whole settled turns.** The agent picks it with `turns` (the N
+  most recent settled turns) or `since` (from the turn containing a text).
+  The in-flight turn is never a candidate — you cannot compact what is
+  still being written.
+- **The agent guides the summary.** `guide` is required: what must survive
+  (decisions + rationale, file states, exact commands/outputs, open threads)
+  and what may go. A standalone request — `[POSTFIX_SYSTEM_PROMPT] +
+  [guide + serialized window]` — produces the summary; `mode: "omit"`
+  skips the call entirely.
+- **Applied as append-only context edits.** The window's first entry carries
+  the replacement text *in place*, the rest are omitted (pi's `context_edit`
+  entries). Originals are never touched: they stay in the session file and
+  `history_pull(from, to)` re-reads them — the same recovery channel as a
+  spilled region. Edits take effect from the next provider request.
+- **Failure-safe.** Provider error, empty/short summary, silence timeout
+  (activity-aware, the qq pattern) → zero edits applied, loud tool error,
+  window intact.
+- **Cache laws (part-g).** The detached call reads nothing from cache and
+  prefills the whole window — and on a real `-np 1` slot it *evicts* the
+  main KV, so the next main turn re-prefills from the first edited entry.
+  A prefix-extension shape (live system + tools + context up to window end
+  + guide) would cache-read everything but the guide — measured, documented
+  as the alternative. The edit's re-prefill cost is shape-independent: it
+  is intrinsic to post-fix.
+- **Logged and counted.** Each post-fix is a `postfix` log entry (span,
+  freed tokens, guide, summary preview — rendered in the transcript) and
+  counts in session usage (`kind: "postfix"`).
+
+Pure logic lives in `postfix-core.ts` (window resolution, guards,
+replacement builder — no pi imports); tests: part-e (window), part-f
+(wiring), part-g (cache laws).
+
+---
+
 ## Background: why pi's compaction costs two full prefills
 
 Prefix caches are keyed on the exact token prefix. Today's pi compaction:

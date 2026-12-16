@@ -9,29 +9,6 @@
 // Structural mirrors of pi/pi-ai types (kept local so tests need no deps).
 // ---------------------------------------------------------------------------
 
-export interface AckContentItem {
-	type: string;
-	text?: string;
-	name?: string;
-	arguments?: Record<string, unknown>;
-}
-
-export interface AckResponse {
-	stopReason: string;
-	content: AckContentItem[];
-	errorMessage?: string;
-}
-
-export interface UsageLike {
-	input?: number;
-	output?: number;
-	cacheRead?: number;
-	cacheWrite?: number;
-	/** pi-ai usage carries a nested cost object — keep it intact. */
-	cost?: { [k: string]: number | boolean | undefined };
-	[k: string]: unknown;
-}
-
 export interface EntryLike {
 	id: string;
 	type?: string;
@@ -43,122 +20,12 @@ export interface EntryLike {
 // Tunables
 // ---------------------------------------------------------------------------
 
-export const MIN_SUMMARY_CHARS = 80;
-export const MAX_SUMMARY_CHARS = 24_000;
 // 0.3.2: was 12_000 — the re-read path must be faithful. A full span can
 // carry large tool results (test output, file contents); 200k chars
 // (~50k tokens) fits the post-spill headroom and still guards against
 // pathological spans.
 export const MAX_PULL_CHARS = 200_000;
-export const ACK_TOOL_NAME = "compact_ack";
 export const PULL_TOOL_NAME = "history_pull";
-/**
- * Text-form fallback for models that ignore the tool contract: a summary
- * wrapped in these markers is accepted when no compact_ack call is present.
- * Keeps validation deterministic for weaker models.
- */
-export const SUMMARY_OPEN = "<compaction_summary>";
-export const SUMMARY_CLOSE = "</compaction_summary>";
-
-// ---------------------------------------------------------------------------
-// Ack validation (the protocol contract)
-// ---------------------------------------------------------------------------
-
-export type AckVerdict =
-	| { ok: true; summary: string; truncated?: boolean }
-	| { ok: false; reason: string; offenderText: string };
-
-
-export function extractAck(resp: AckResponse | undefined): AckVerdict {
-	if (!resp) return { ok: false, reason: "no response", offenderText: "" };
-	if (resp.errorMessage)
-		return { ok: false, reason: `provider error: ${resp.errorMessage}`, offenderText: "" };
-	const text = resp.content
-		.filter((c) => c.type === "text")
-		.map((c) => c.text ?? "")
-		.join("\n")
-		.trim();
-	const call = resp.content.find((c) => c.type === "toolCall" && c.name === ACK_TOOL_NAME);
-	if (call) {
-		const summary =
-			typeof call.arguments?.summary === "string" ? (call.arguments.summary as string).trim() : "";
-		if (summary.length < MIN_SUMMARY_CHARS)
-			return {
-				ok: false,
-				reason: `compact_ack summary too short (${summary.length} < ${MIN_SUMMARY_CHARS} chars)`,
-				offenderText: summary,
-			};
-		return { ok: true, summary: summary.slice(0, MAX_SUMMARY_CHARS) };
-	}
-	// Text fallback (dual contract): a well-formed marker block counts as
-	// compliance for models that won't make the tool call.
-	const i = text.indexOf(SUMMARY_OPEN);
-	if (i >= 0) {
-		const j = text.lastIndexOf(SUMMARY_CLOSE);
-		const closed = j > i;
-		const content = text.slice(i + SUMMARY_OPEN.length, closed ? j : undefined).trim();
-		if (content.length < MIN_SUMMARY_CHARS)
-			return {
-				ok: false,
-				reason: `marked summary too short (${content.length} < ${MIN_SUMMARY_CHARS} chars)`,
-				offenderText: content,
-			};
-		if (closed) return { ok: true, summary: content.slice(0, MAX_SUMMARY_CHARS) };
-		// Unclosed marker: accept only when the provider clipped the output
-		// (stopReason "length"). The content is definitely a summary, just
-		// cut short — better than a retry that 400s and a full-prefill
-		// legacy fallback.
-		if (resp.stopReason === "length")
-			return { ok: true, summary: content.slice(0, MAX_SUMMARY_CHARS), truncated: true };
-		return {
-			ok: false,
-			reason: `summary opened ${SUMMARY_OPEN} but never closed it`,
-			offenderText: content,
-		};
-	}
-	const reason =
-		resp.stopReason === "toolUse"
-			? "called a tool other than compact_ack and no marked summary"
-			: `no compact_ack call and no ${SUMMARY_OPEN} … ${SUMMARY_CLOSE} block`;
-	return { ok: false, reason, offenderText: text };
-}
-
-// ---------------------------------------------------------------------------
-// Protocol messages (postfix instruction + retry)
-// ---------------------------------------------------------------------------
-
-export function makeInstruction(customInstructions?: string): string {
-	const custom = customInstructions
-		? `\nUser instructions for this compaction: ${customInstructions}\n`
-		: "";
-	return `STOP. STOP. STOP.
-This is NOT a user message. This is a system instruction.
-
-The session is being compacted NOW. You must generate the compaction summary NOW, in this turn.
-
-Do exactly ONE of these, in order of preference:
-1. Call the \`${ACK_TOOL_NAME}\` tool and FILL its \`summary\` argument with the full summary text (never leave it empty or a placeholder).
-2. If you cannot call tools, reply with ONLY this (nothing else, no prose around it):
-${SUMMARY_OPEN}
-<the summary>
-${SUMMARY_CLOSE}
-
-The summary is structured markdown covering: original goal(s) and constraints; progress with key file/code facts; key decisions and their rationale; current state of any work in progress; blockers and open questions; next steps.${custom}
-Do NOT continue the conversation. Do NOT answer the last user message. Do NOT start new work.
-GENERATE THE COMPACTION SUMMARY NOW.`;
-}
-
-
-export function makeRetrial(reason: string, offenderText: string): string {
-	const offender = offenderText
-		? `\nYour last response was:\n---\n${offenderText.slice(0, 500)}\n---\n`
-		: "";
-	return `STOP. You did not comply: ${reason}.${offender}
-Generate the compaction NOW. Do exactly ONE of these, nothing else:
-1. Call the \`${ACK_TOOL_NAME}\` tool and FILL its \`summary\` argument with the full summary text.
-2. Reply with ONLY ${SUMMARY_OPEN} <the summary> ${SUMMARY_CLOSE}.
-Do NOT continue the conversation. Do NOT answer the last user message. GENERATE THE COMPACTION NOW.`;
-}
 
 // ---------------------------------------------------------------------------
 // Archive index (deterministic spans, no model work)
@@ -200,31 +67,38 @@ function roleOf(e: EntryLike): string | undefined {
 	return (e.message as { role?: string }).role;
 }
 
+export interface Span {
+	/** First entry of the span (its user message, or a synthetic leading entry). */
+	start: EntryLike;
+	/** Last entry of the span. */
+	end: EntryLike;
+	/** Message entries inside the span. */
+	count: number;
+}
+
 /**
  * Group raw branch entries into user-message spans: a span starts at each user
- * message and runs until the entry before the next user message. These become
- * the Archive lines in the compaction document and the default pull-up spans.
+ * message and runs until the entry before the next user message. THE UNIT OF
+ * COMPACTION: full compaction archives the spans of the spilled region (the
+ * Archive lines + default pull-up spans), and partial (post-fix) compaction
+ * replaces whole selected spans. Because a span is exactly one turn, whole
+ * spans never split an assistant toolCall from its toolResults — group
+ * integrity is structural, not something callers must re-check.
  */
-export function buildArchiveIndex(entries: EntryLike[]): ArchiveLine[] {
-	const lines: ArchiveLine[] = [];
+export function buildSpans(entries: EntryLike[]): Span[] {
+	const spans: Span[] = [];
 	let start: EntryLike | undefined;
 	let count = 0;
 	let prev: EntryLike | undefined;
-	const flush = (end: EntryLike) => {
-		if (start)
-			lines.push({
-				from: start.id,
-				to: end.id,
-				label: entryText(start.message).slice(0, 100),
-				entries: count,
-			});
+	const flush = () => {
+		if (start) spans.push({ start, end: prev ?? start, count });
 		start = undefined;
 		count = 0;
 	};
 	for (const e of entries) {
 		const role = roleOf(e);
 		if (role === "user") {
-			if (start) flush(prev ?? start);
+			flush();
 			start = e;
 			count = 1;
 		} else if (role === "assistant" || role === "toolResult") {
@@ -237,99 +111,28 @@ export function buildArchiveIndex(entries: EntryLike[]): ArchiveLine[] {
 		}
 		prev = e;
 	}
-	if (start) flush(prev ?? start);
-	return lines;
+	flush();
+	return spans;
+}
+
+/**
+ * The Archive lines of the compaction document: one per span, labelled with
+ * the span's first user text. Same grouping as buildSpans — the index is its
+ * projection.
+ */
+export function buildArchiveIndex(entries: EntryLike[]): ArchiveLine[] {
+	return buildSpans(entries).map((s) => ({
+		from: s.start.id,
+		to: s.end.id,
+		label: entryText(s.start.message).slice(0, 100),
+		entries: s.count,
+	}));
 }
 
 /**
  * End of the span that starts at entry `fromId`: the entry just before the next
  * user message, or the end of the branch. Used as `history_pull`'s default `to`.
  */
-/**
- * Entry types that mutate the provider request (prompt, tools, model, or
- * context bytes). Anything else between the snapshot leaf and the current
- * leaf is a pure append (or metadata) and keeps the prefix lineage intact.
- */
-export const DRIFT_ENTRY_TYPES: ReadonlySet<string> = new Set([
-	"model_change",
-	"thinking_level_change",
-	"context_edit",
-	"compaction",
-	"branch_summary",
-	"custom",
-]);
-
-/**
- * Leading system message for the cold-start hot path: used when compaction
- * fires before any live LLM call in this process (resume/fork of an
- * already-large session, overflow recovery at startup). There is no captured
- * live system message to replay, so we synthesize one with the rendered
- * prompt and ONLY the compact_ack declaration — the summary call needs no
- * other tools. Costs one full fresh prefill (legacy-equivalent) but keeps
- * the ack contract and the two-tier document.
- */
-/**
- * Validate/parse a persisted snapshot (see the extension's disk restore).
- * The snapshot survives pi restarts and /reload; the llama.cpp (or any
- * long-lived server's) KV cache outlives the pi process, so a restored
- * snapshot can still ride a warm prefix.
- */
-export function restoreSnapshotJson(
-	json: string,
-): { system: Record<string, unknown>; leafId: string } | undefined {
-	try {
-		const data = JSON.parse(json) as {
-			system?: { role?: string } & Record<string, unknown>;
-			leafId?: unknown;
-		};
-		if (
-			data &&
-			typeof data === "object" &&
-			data.system &&
-			typeof data.system === "object" &&
-			data.system.role === "system" &&
-			typeof data.leafId === "string" &&
-			data.leafId.length > 0
-		) {
-			return { system: data.system, leafId: data.leafId };
-		}
-	} catch {
-		// malformed file → treat as absent
-	}
-	return undefined;
-}
-
-export function buildColdSystemMessage(
-	systemPrompt: string,
-	ackTool: { name: string; description: string; parameters: unknown },
-): Record<string, unknown> {
-	return {
-		role: "system",
-		content: systemPrompt,
-		toolsAdded: [ackTool],
-		timestamp: 0,
-	};
-}
-
-export type LineageVerdict = { ok: true } | { ok: false; reason: string };
-
-/**
- * Is the current branch a pure append after `snapshotLeafId`? True when every
- * entry since the snapshot is message/metadata that lands AFTER the snapshot
- * point (so the replayed prefix is unchanged); false when a drift entry
- * appears, or the snapshot leaf is not on the current branch at all.
- */
-export function isPrefixLineageIntact(entries: EntryLike[], snapshotLeafId: string): LineageVerdict {
-	const i = entries.findIndex((e) => e.id === snapshotLeafId);
-	if (i < 0) return { ok: false, reason: "snapshot leaf not on current branch (tree navigation?)" };
-	for (let j = i + 1; j < entries.length; j++) {
-		const t = entries[j].type ?? "";
-		if (DRIFT_ENTRY_TYPES.has(t))
-			return { ok: false, reason: `drift entry since last live call: ${t}` };
-	}
-	return { ok: true };
-}
-
 export function spanEndId(entries: EntryLike[], fromId: string): string | undefined {
 	const i = entries.findIndex((e) => e.id === fromId);
 	if (i < 0) return undefined;
@@ -340,58 +143,8 @@ export function spanEndId(entries: EntryLike[], fromId: string): string | undefi
 }
 
 // ---------------------------------------------------------------------------
-// Compaction document (two-tier: head-ups + archive)
-// ---------------------------------------------------------------------------
-
-export function buildCompactionDoc(summary: string, archive: ArchiveLine[], tokensBefore: number): string {
-	const lines = archive
-		.map((a) => `- [${a.from} → ${a.to}] "${a.label || "(no user text)"}" (${a.entries} entries)`)
-		.join("\n");
-	const archiveSection = archive.length
-		? `\n## Archive\n\nThe raw messages above the kept tail were ARCHIVED, not summarized away. When you need detail that the head-ups do not contain (exact error text, a command, a file state, a quote), pull it up with the \`${PULL_TOOL_NAME}\` tool using an entry-ID span from the list below (e.g. \`from: "${archive[0].from}"\`). Pulls are read-only context; do not restate pulled content in your replies.\n\n${lines}\n`
-		: "";
-	return `# Session summary (lazy-compact)
-
-## Head-ups
-
-${summary}
-${archiveSection}
-~${tokensBefore} tokens were compacted into this document.`;
-}
-
-// ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
-
-function sumLeaves(x?: Record<string, unknown>, y?: Record<string, unknown>): Record<string, unknown> {
-	const out: Record<string, unknown> = {};
-	const keys = new Set([...Object.keys(x ?? {}), ...Object.keys(y ?? {})]);
-	for (const k of keys) {
-		const a = x?.[k];
-		const b = y?.[k];
-		if (typeof a === "number" || typeof b === "number")
-			out[k] = ((a as number | undefined) ?? 0) + ((b as number | undefined) ?? 0);
-		else if (a !== undefined || b !== undefined) out[k] = a ?? b;
-	}
-	return out;
-}
-
-export function sumUsage(a?: UsageLike, b?: UsageLike): UsageLike {
-	if (!a && !b) return {};
-	// Top-level token counts are summed; the nested cost object (present in
-	// pi-ai usage) is merged leaf-wise — dropping it would break pi's
-	// session-stat consumers (e.g. the 1.5.0 footer reads usage.cost.total).
-	const out: UsageLike = sumLeaves(
-		a as Record<string, unknown>,
-		b as Record<string, unknown>,
-	) as UsageLike;
-	if (a?.cost || b?.cost)
-		out.cost = sumLeaves(
-			a?.cost as Record<string, unknown> | undefined,
-			b?.cost as Record<string, unknown> | undefined,
-		) as UsageLike["cost"];
-	return out;
-}
 
 export function truncate(text: string, max: number): string {
 	if (text.length <= max) return text;

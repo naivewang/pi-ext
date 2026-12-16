@@ -28,7 +28,19 @@ export interface MockEntry {
 	id: string;
 	type: string; // "message" | "custom" | "usage" | ...
 	customType?: string; // set when type === "custom" (mirrors pi's CustomEntry)
-	data?: { question?: string; fork?: boolean; closed?: boolean }; // CustomEntry.data
+	data?: {
+		question?: string;
+		fork?: boolean;
+		closed?: boolean;
+		// "qq-mid" note entry (mid-turn direct answer):
+		label?: string;
+		answer?: string;
+		sessionId?: string;
+		ts?: number;
+		// custom_message entry (merged mid-turn Q&A), mirroring pi's CustomMessage:
+		content?: unknown;
+		display?: boolean;
+	}; // CustomEntry.data
 	parentId: string | null;
 	message?: { role: string; content: unknown; usage?: MockUsage; provider?: string; model?: string; responseModel?: string };
 	// usage-entry fields (type === "usage"), mirroring pi's UsageEntry:
@@ -80,6 +92,19 @@ export class MockSession {
 		this.entries.set(e.id, e);
 		this.leafId = e.id;
 		return e;
+	}
+
+	/**
+	 * Mirrors pi's SessionManager.buildSessionProjection — the real one is
+	 * compaction-aware; the mock projects the branch's message entries (the
+	 * extension feeds them through pi's REAL convertToLlm at runtime).
+	 */
+	buildSessionProjection(): { messages: Array<{ role: string; content: unknown }> } {
+		const messages: Array<{ role: string; content: unknown }> = [];
+		for (const e of this.getBranch()) {
+			if (e.type === "message" && e.message) messages.push(e.message as { role: string; content: unknown });
+		}
+		return { messages };
 	}
 
 	/** Entries from the root to the given leaf (default: current leaf). */
@@ -149,6 +174,13 @@ export class MockCtx {
 	terminal = new Set<(data: string) => { consume?: boolean } | undefined>();
 	navigatedTo: string[] = [];
 	model = { id: "mock-model", provider: "mock" };
+	/**
+	 * Mirrors pi's ExtensionContext.modelRegistry — makeEnv wires
+	 * streamSimple to the mock pi's fake mid-turn stream. Tests can set it to
+	 * undefined to simulate an older pi (no direct calls possible → the
+	 * extension skips the mid-turn path silently and queues).
+	 */
+	modelRegistry?: { streamSimple: (model: unknown, context: unknown, options?: unknown) => unknown };
 	contextUsage: { tokens: number | null; contextWindow: number } | null = null;
 	/**
 	 * Fork simulation: tests install this to document the regression guard —

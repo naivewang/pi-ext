@@ -15,6 +15,8 @@
  * 11. True deletion: pruneBranches self-patch + drop ladder
  * 12. Sub-threads (/sub) and /merge — in-session grouping; drop/merge are
  *     always session-wide (initial /qq + follow-ups + sub-threads)
+ * 13. Mid-turn direct answers (/qq while busy): direct call, deferred
+ *     f/m/d gate, queue fallback, accumulation, older-pi degradation
  */
 
 import { test, afterEach } from "node:test";
@@ -712,6 +714,7 @@ test("failed question mid-thread keeps the thread alive", async () => {
 // ---------------------------------------------------------------------------
 
 test("busy on call → queues, runs after the flow settles", async () => {
+	config.midTurn = false; // this group tests the QUEUE mechanism itself
 	const env = makeEnv({ answer: "a" });
 	externalRun(env, { settleAfterMs: 40, answer: "external done" });
 
@@ -728,6 +731,7 @@ test("busy on call → queues, runs after the flow settles", async () => {
 });
 
 test("queue loop waits out a run that starts right after a settle", async () => {
+	config.midTurn = false; // queue-mechanism test (mid-turn would answer directly)
 	const env = makeEnv({ answer: "a" });
 	externalRun(env, {
 		settleAfterMs: 30,
@@ -746,6 +750,7 @@ test("queue loop waits out a run that starts right after a settle", async () => 
 });
 
 test("queue timeout → gives up, in-flight released", async () => {
+	config.midTurn = false; // queue-mechanism test
 	config.queueTimeoutMs = 80;
 	const env = makeEnv({ answer: "a" });
 	env.ctx.idle = false; // busy forever, never settles
@@ -1466,4 +1471,294 @@ test("near-miss OUTSIDE the session is an ordinary message", async () => {
 	const res = await submitInput(env, "/nvm'");
 	assert.equal(res, "message", "no session → scope rule: ordinary text");
 	assert.equal(env.pi.sentMessages.at(-1), "/nvm'");
+});
+
+// ---------------------------------------------------------------------------
+// 13. Mid-turn direct answers (/qq while busy)
+// ---------------------------------------------------------------------------
+
+test("mid-turn: /qq while busy answers via a direct call — no queueing", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "the mid-turn answer" } });
+	externalRun(env, { settleAfterMs: 200, answer: "external done" });
+
+	const p = run(env, "qq", "what is X?");
+	await p; // resolves once the direct answer is stored
+
+	assert.equal(env.pi.streamCalls.length, 1, "exactly one direct call");
+	const call = env.pi.streamCalls[0];
+	const msgs = (call.context as { messages: Array<{ role: string; content: unknown }> }).messages;
+	const last = msgs[msgs.length - 1];
+	assert.equal(last.role, "user");
+	assert.ok(String(last.content).startsWith("qq: what is X?"), "question appended");
+	assert.ok(String(last.content).includes("Do not use any tools"), "the no-tools note is sent");
+	// The session's own history rode along (compaction-aware projection).
+	assert.ok(msgs.some((m) => m.content === "main question"), "session history included");
+	assert.equal(env.pi.sentMessages.length, 0, "NOT queued as a session message");
+	// The answer is a transcript note, not a session turn.
+	const note = env.session.branch().find((e) => e.customType === "qq-mid");
+	assert.ok(note, "qq-mid note entry appended");
+	assert.equal((note!.data as { answer: string }).answer, "the mid-turn answer");
+	assert.equal((note!.data as { question: string }).question, "what is X?");
+	// The gate is DEFERRED: the flow is still busy → no keypress gate yet.
+	assert.ok(!isPending(env), "no gate while the flow is still busy");
+	await p;
+});
+
+test("mid-turn: the f/m/d gate is deferred until the flow settles", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "mid answer" } });
+	externalRun(env, { settleAfterMs: 60, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await p;
+	assert.ok(!isPending(env), "no gate while busy");
+	await waitFor(() => isPending(env), "gate presents when the flow settles");
+	assert.ok(
+		env.ctx.statuses.some((s) => s.key === "qq" && s.status?.includes("mid-turn side answer")),
+		"status advertises the deferred choice",
+	);
+	// Same contract as the first-answer gate: everything except f/m/d is swallowed.
+	assert.deepEqual(env.ctx.press("x"), [{ consume: true }], "stray keys are swallowed");
+	env.ctx.press("m");
+	assert.ok(!isPending(env), "gate released by the choice");
+	await p;
+});
+
+test("mid-turn: m merges the Q&A into the conversation (custom message)", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "merged answer text" } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "merge me?");
+	await p;
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("m");
+
+	assert.equal(env.pi.sentCustomMessages.length, 1, "one merged custom message");
+	const { message, options } = env.pi.sentCustomMessages[0];
+	assert.equal(message.customType, "qq");
+	assert.deepEqual(options, { triggerTurn: false }, "injected without triggering a turn");
+	const text = (message.content as Array<{ text: string }>)[0].text;
+	assert.ok(text.startsWith("qq: merge me?"), "question first");
+	assert.ok(text.includes("merged answer text"), "answer injected into the context channel");
+	// The note entry stays as the visible record.
+	assert.ok(env.session.branch().some((e) => e.customType === "qq-mid"), "note persists");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("merged")), "merge notification");
+	assert.ok(!isPending(env), "gate released");
+	await p;
+});
+
+test("mid-turn: f opens the side thread and anchors it for follow-ups", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "first answer" } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q1");
+	await p;
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("f");
+	await p;
+	assert.ok(env.ctx.notifyOf((m) => m.includes("side thread open")), "mode opened");
+
+	// Plain text now runs as a follow-up — a REAL session turn (the thread
+	// was anchored at the gate, so threadAlive() keeps the mode alive).
+	const res = await submitInput(env, "follow-up?");
+	assert.equal(res, "consumed", "input hijacked into the side thread");
+	assert.ok(env.pi.sentMessages.some((t) => t.startsWith("qq: follow-up?")), "follow-up ran as a session turn");
+	assert.equal(env.pi.streamCalls.length, 1, "no second direct call");
+});
+
+test("mid-turn: d dismisses — the note stays in the transcript, out of context", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "note answer" } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await p;
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("d");
+
+	assert.ok(env.ctx.notifyOf((m) => m.includes("stay")), "honest dismiss notice");
+	assert.ok(env.session.branch().some((e) => e.customType === "qq-mid"), "note persists");
+	assert.equal(env.pi.sentCustomMessages.length, 0, "nothing merged");
+	assert.ok(!isPending(env), "gate released");
+	await p;
+});
+
+test("mid-turn: a failed direct call falls back to the queue path", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { fail: true } });
+	externalRun(env, { settleAfterMs: 40, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await waitFor(() => isPending(env), "PENDING via the queue path");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("mid-turn answer failed")), "fallback notification");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("queued")), "then queued");
+	assert.ok(env.pi.sentMessages.some((t) => t.startsWith("qq: q")), "ran as a session turn after settle");
+	assert.ok(!env.session.branch().some((e) => e.customType === "qq-mid"), "no note entry on failure");
+	env.ctx.press("m");
+	await p;
+});
+
+test("mid-turn: an empty answer falls back to the queue path", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { noText: true } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await waitFor(() => isPending(env), "PENDING via the queue path");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("mid-turn answer failed")));
+	env.ctx.press("m");
+	await p;
+});
+
+test("mid-turn: a hung direct call is aborted by the silence timeout → queue fallback", async () => {
+	config.settleTimeoutMs = 80;
+	const env = makeEnv({ answer: "a", midTurn: { hang: true } });
+	externalRun(env, { settleAfterMs: 250, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await waitFor(() => isPending(env), "PENDING via the queue path after the timeout", 5000);
+	assert.ok(env.ctx.notifyOf((m) => m.includes("mid-turn answer failed")), "timeout → fallback");
+	env.ctx.press("m");
+	await p;
+});
+
+test("mid-turn: several questions accumulate — the gate offers them together", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "an answer" } });
+	externalRun(env, { settleAfterMs: 400, answer: "external done" });
+
+	const p1 = run(env, "qq", "q1");
+	await p1;
+	const p2 = run(env, "qq", "q2"); // still busy → another direct call
+	await p2;
+	assert.equal(env.pi.streamCalls.length, 2, "two direct calls");
+	assert.ok(!isPending(env), "gate still deferred while busy");
+
+	await waitFor(() => isPending(env), "gate when the flow settles");
+	env.ctx.press("m");
+	assert.equal(env.pi.sentCustomMessages.length, 2, "both merged");
+	await p1;
+	await p2;
+});
+
+test("mid-turn: usage is recorded via appendUsage", async () => {
+	const usage = mkUsage(50, 25);
+	const env = makeEnv({ answer: "a", midTurn: { answer: "x", usage } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await p;
+	assert.equal(env.pi.usages.length, 1);
+	assert.equal(env.pi.usages[0].kind, "qq-mid");
+	assert.equal(env.pi.usages[0].provider, "mock");
+	assert.deepEqual(env.pi.usages[0].usage, usage);
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("d");
+	await p;
+});
+
+test("mid-turn: works on a pi without appendUsage (older runtime)", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "x", usage: mkUsage(1, 1) } });
+	delete (env.pi as { appendUsage?: unknown }).appendUsage;
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await p;
+	assert.ok(env.session.branch().some((e) => e.customType === "qq-mid"), "answer still stored");
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("d");
+	await p;
+});
+
+test("mid-turn disabled → the queue path is unchanged", async () => {
+	config.midTurn = false;
+	const env = makeEnv({ answer: "a" });
+	externalRun(env, { settleAfterMs: 40, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await waitFor(() => isPending(env), "PENDING after settle");
+	assert.equal(env.pi.streamCalls.length, 0, "no direct call");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("queued")), "queued as before");
+	env.ctx.press("m");
+	await p;
+});
+
+test("/qqro never mid-turns (the read-only guardrail needs a real turn)", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "should not happen" } });
+	externalRun(env, { settleAfterMs: 40, answer: "external done" });
+
+	const p = run(env, "qqro", "q");
+	await waitFor(() => isPending(env), "PENDING after settle");
+	assert.equal(env.pi.streamCalls.length, 0, "no direct call for /qqro");
+	assert.ok(env.pi.sentMessages.some((t) => t.startsWith("qqro: q")), "ran as a guarded session turn");
+	env.ctx.press("m");
+	await p;
+});
+
+test("mid-turn: a pi without modelRegistry.streamSimple queues silently", async () => {
+	const env = makeEnv({ answer: "a" });
+	env.ctx.modelRegistry = undefined; // older pi: no direct calls possible
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	assert.ok(env.ctx.notifyOf((m) => m.includes("queued")), "queued without a failed-call warning");
+	assert.ok(!env.ctx.notifyOf((m) => m.includes("mid-turn answer failed")));
+	await waitFor(() => isPending(env), "PENDING");
+	env.ctx.press("m");
+	await p;
+});
+
+test("mid-turn: a session switch before the gate drops the pending state", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "note" } });
+	externalRun(env, { settleAfterMs: 60, answer: "external done" });
+
+	const before = env.pi.activeByEvent("agent_settled");
+	const p = run(env, "qq", "q");
+	await p;
+	assert.equal(env.pi.activeByEvent("agent_settled"), before + 1, "wait listener armed while busy");
+
+	env.session.sessionId = "session-2"; // /new before the flow settles
+	await waitFor(() => env.pi.activeByEvent("agent_settled") === before, "wait listener dropped on the switch");
+	assert.ok(!isPending(env), "no gate presented for the dropped pending");
+	await p;
+});
+
+test("mid-turn: the qq-mid entry renderer is registered and renders", async () => {
+	const env = makeEnv({ answer: "a" });
+	const renderer = env.pi.entryRenderers.get("qq-mid");
+	assert.ok(renderer, "renderer registered at load");
+	const theme = { fg: (_c: string, t: string) => t, bg: (_c: string, t: string) => t };
+	const comp = renderer!({ data: { label: "qq", question: "q?", answer: "a!", sessionId: "s", ts: 1 } }, {}, theme);
+	assert.ok(comp, "renders for valid data");
+	assert.equal(renderer!({ data: { nope: true } }, {}, theme), undefined, "garbage data renders nothing");
+});
+
+test("mid-turn: non-interactive mode stores notes without a gate", async () => {
+	const env = makeEnv({ answer: "a", midTurn: { answer: "note" } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q");
+	await p;
+	// RPC-style: no terminal input capability at settle time.
+	(env.ctx.ui as { onTerminalInput?: unknown }).onTerminalInput = undefined;
+	await waitFor(() => !!env.ctx.notifyOf((m) => m.includes("saved as transcript notes")), "non-interactive resolution");
+	assert.ok(!isPending(env), "no gate armed");
+	await p;
+});
+
+test("mid-turn: a failed follow-up in the f-thread fails loud, not crashes (event ctx lacks navigateTree)", async () => {
+	const env = makeEnv({ answer: null, midTurn: { answer: "first answer" } });
+	externalRun(env, { settleAfterMs: 30, answer: "external done" });
+
+	const p = run(env, "qq", "q1");
+	await p;
+	await waitFor(() => isPending(env), "gate");
+	env.ctx.press("f");
+	await p;
+
+	// The follow-up runs on the context the mode was entered with — pi's
+	// EVENT contexts lack navigateTree (the mock's emit mirrors that). A
+	// failed follow-up rewind must fail loud and actionable, not TypeError.
+	const res = await submitInput(env, "follow-up?");
+	assert.equal(res, "consumed");
+	const fail = env.ctx.notifyOf((m) => m.includes("rewind failed"));
+	assert.ok(fail, "fail-loud notification, not a crash");
+	assert.ok(fail!.message.includes("navigateTree"), "names the gap");
+	assert.ok(fail!.message.includes("/nvm"), "points at the escape hatch");
+	assert.ok(env.ctx.editorComponents.at(-1), "the mode survives");
 });

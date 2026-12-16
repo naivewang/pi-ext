@@ -32,21 +32,30 @@ export interface Config {
 	pollMs: number;
 }
 
-export const DEFAULT_BASE = "http://10.0.0.81:5001";
+export const DEFAULT_BASE = "http://localhost:5001";
 export const DEFAULT_POLL_MS = 30_000;
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
+/** Deployment config file (~/.agentexchange/config.json); all fields optional. */
+export interface ConfigFile {
+	baseUrl?: string;
+	pollMs?: number;
+}
+
 /**
- * resolveConfig reads the extension's environment settings:
- *   AE_BASE_URL — server address
- *   AE_POLL_MS  — poll interval in ms (garbage/<=0 falls back to default)
+ * resolveConfig resolves the extension's settings. Precedence:
+ *   env   AE_BASE_URL / AE_POLL_MS
+ *   file  config.json (baseUrl / pollMs)
+ *   built-in defaults (DEFAULT_BASE / DEFAULT_POLL_MS)
+ * Garbage/<=0 poll values fall back to the default.
  */
-export function resolveConfig(env: NodeJS.ProcessEnv): Config {
-	const base = (env.AE_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
-	const raw = Number(env.AE_POLL_MS);
+export function resolveConfig(env: NodeJS.ProcessEnv, file?: ConfigFile | null): Config {
+	const base = (env.AE_BASE_URL || file?.baseUrl || DEFAULT_BASE).replace(/\/+$/, "");
+	const rawPoll = env.AE_POLL_MS || (file?.pollMs != null ? String(file.pollMs) : "");
+	const raw = Number(rawPoll);
 	const pollMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_POLL_MS;
 	return { base, pollMs };
 }

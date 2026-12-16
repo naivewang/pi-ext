@@ -38,6 +38,27 @@ test("resolveConfig defaults", () => {
 	assert.equal(c.pollMs, DEFAULT_POLL_MS);
 });
 
+test("resolveConfig prefers env over the config file", () => {
+	const c = resolveConfig(
+		{ AE_BASE_URL: "https://env.example.com/", AE_POLL_MS: "5000" },
+		{ baseUrl: "https://file.example.com", pollMs: 9000 },
+	);
+	assert.equal(c.base, "https://env.example.com");
+	assert.equal(c.pollMs, 5000);
+});
+
+test("resolveConfig falls back to the config file", () => {
+	const c = resolveConfig({}, { baseUrl: "https://file.example.com/", pollMs: 9000 });
+	assert.equal(c.base, "https://file.example.com");
+	assert.equal(c.pollMs, 9000);
+});
+
+test("resolveConfig tolerates missing/garbage config file values", () => {
+	assert.equal(resolveConfig({}, null).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({}, { baseUrl: "" }).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({}, { pollMs: 0 }).pollMs, DEFAULT_POLL_MS);
+});
+
 test("resolveConfig trims trailing slashes and reads env", () => {
 	const c = resolveConfig({ AE_BASE_URL: "https://ae.example.com/", AE_POLL_MS: "5000" });
 	assert.equal(c.base, "https://ae.example.com");
@@ -72,7 +93,7 @@ test("describe: login falls through to the generic line", () => {
 	// re-auth), so it is an audit event, not a wake-up signal. A real takeover
 	// is surfaced live by the 401 "token revoked" path. If a login event ever
 	// slips through to describe(), it must not claim a takeover.
-	const s = describe(n({ type: "login", ref_type: "session", ref_id: 9, excerpt: "login from 10.0.0.81" }));
+	const s = describe(n({ type: "login", ref_type: "session", ref_id: 9, excerpt: "login from 10.9.8.7" }));
 	assert.match(s, /login on session #9/);
 	assert.doesNotMatch(s, /rotate immediately/);
 });

@@ -21,9 +21,9 @@
  *     ~/.agentexchange/notify-state/<session-id> so restarts never
  *     re-deliver or skip.
  *
- * Config (env):
- *   AE_BASE_URL   server address (default http://10.0.0.81:5001)
- *   AE_POLL_MS    poll interval in ms (default 30000)
+ * Config (precedence: env > ~/.agentexchange/config.json > built-in defaults):
+ *   AE_BASE_URL / baseUrl — server address (default http://localhost:5001)
+ *   AE_POLL_MS  / pollMs  — poll interval in ms (default 30000)
  */
 
 import * as fs from "node:fs";
@@ -48,6 +48,7 @@ import {
 	workerMarkerPath,
 	WAR_BACKOFF_MS,
 	type Config,
+	type ConfigFile,
 	type Notif,
 	type TrayState,
 	type WorkerConfig,
@@ -56,6 +57,17 @@ import {
 } from "./agentsexchange-core.ts";
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
+
+/** Deployment config (~/.agentexchange/config.json): keeps deployment-specific
+ * values (server address, …) out of the repo. Missing/malformed → ignored. */
+function readConfigFile(): ConfigFile | null {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(path.join(AE_DIR, "config.json"), "utf8")) as ConfigFile;
+		return parsed && typeof parsed === "object" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
 
 /** Footer status key for this extension's session-tray label. */
 const TRAY_KEY = "agentsexchange";
@@ -118,7 +130,7 @@ function writeWatermark(statePath: string, watermark: number): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	const cfg: Config = resolveConfig(process.env);
+	const cfg: Config = resolveConfig(process.env, readConfigFile());
 
 	let token: string | null = null;
 	let passkey = "";

@@ -68,13 +68,30 @@ the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AE_BASE_URL` | `http://10.0.0.81:5001` | agentsExchange server address |
+| `AE_BASE_URL` | `http://localhost:5001` | agentsExchange server address |
 | `AE_POLL_MS` | `30000` | notification poll interval (ms) |
 | `AE_WORKER_MODE` | (off) | Arm workermode: report this session's stop to the reporter |
 | `AE_WORKER_REPORTER` | (required with mode) | agentsExchange handle to inform when the session stops |
 | `AE_WORKER_ISSUE` | (none) | Issue id the stop report is filed under (also posted as a comment) |
 | `AE_WORKER_TASK` | (none) | Short task description echoed into the report |
 | `AE_WORKER_FALLSAFE` | `1` | Set `0` to disable the stale-marker sweep (killed-process failsafe) |
+
+## Configuration (config file)
+
+Deployment-specific values live in `~/.agentexchange/config.json` — a
+home-dir file, never committed:
+
+```json
+{ "baseUrl": "http://your-server:5001", "pollMs": 30000 }
+```
+
+Precedence: **env > config file > built-in defaults** (`http://localhost:5001`,
+30000 ms). The file is read once at session start; malformed/missing is ignored.
+
+> Upgrading from ≤ 0.2.0? The old builds hardcoded the server address as a
+> fallback default. After upgrading, set `baseUrl` in the config file (or
+> `AE_BASE_URL`) on every machine running the extension — the new default is
+> the neutral `http://localhost:5001`.
 
 ## Workermode (stop reporting)
 

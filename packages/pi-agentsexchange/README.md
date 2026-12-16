@@ -100,8 +100,8 @@ start; `/reload` picks up changes.
 
 ## Workermode (stop reporting)
 
-A **worker** session can hand its result to whoever assigned the work
-automatically — no user involvement at any point:
+A **worker** session can hand its result to whoever assigned the work.
+Workermode is **off by default** — arming is always an explicit choice:
 
 - **Toggle with the `/workermode` slash command** (the user-facing option):
   - `/workermode @elvinw` — arm: on session stop, @elvinw is informed.
@@ -109,8 +109,9 @@ automatically — no user involvement at any point:
   - `/workermode off` — disarm; `/workermode` — status.
 - **Headless runs** (no user to type commands): arm via env —
   `AE_WORKER_MODE=1 AE_WORKER_REPORTER=@elvinw AE_WORKER_ISSUE=42 pi`.
-- The agent can also arm it autonomously via the `workermode` tool (e.g. when
-  an `assigned` notification names the reporter).
+- The agent can arm it via the `workermode` tool — but only when you
+  explicitly ask or confirm; it never arms itself, not even for an
+  `assigned` notification.
 - **On session stop** (quit / `/new` / `/resume` / `/fork`; *not* `/reload` —
   the session continues there) the extension POSTs `/api/worker/report`:
   - `final` — the current run's final assistant message (the worker's

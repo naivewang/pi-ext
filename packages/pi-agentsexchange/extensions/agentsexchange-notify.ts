@@ -21,9 +21,10 @@
  *     ~/.agentexchange/notify-state/<session-id> so restarts never
  *     re-deliver or skip.
  *
- * Config (precedence: env > ~/.agentexchange/config.json > built-in defaults):
- *   AE_BASE_URL / baseUrl — server address (default http://localhost:5001)
- *   AE_POLL_MS  / pollMs  — poll interval in ms (default 30000)
+ * Config (precedence: pi settings > env > built-in defaults):
+ *   pi settings.json  { "agentsexchange": { "baseUrl": "...", "pollMs": 30000 } }
+ *   env fallback      AE_BASE_URL / AE_POLL_MS (scripting/headless)
+ *   defaults          http://localhost:5001 / 30000 ms
  */
 
 import * as fs from "node:fs";
@@ -48,7 +49,7 @@ import {
 	workerMarkerPath,
 	WAR_BACKOFF_MS,
 	type Config,
-	type ConfigFile,
+	type ExtensionSettings,
 	type Notif,
 	type TrayState,
 	type WorkerConfig,
@@ -58,12 +59,14 @@ import {
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
 
-/** Deployment config (~/.agentexchange/config.json): keeps deployment-specific
- * values (server address, …) out of the repo. Missing/malformed → ignored. */
-function readConfigFile(): ConfigFile | null {
+/** Extension settings from pi's settings.json: the "agentsexchange" section
+ * ({ baseUrl, pollMs }). pi.getSettings() merges global + project settings;
+ * custom sections pass through untouched. Missing/malformed → null. */
+function settingsFromPi(pi: ExtensionAPI): ExtensionSettings | null {
 	try {
-		const parsed = JSON.parse(fs.readFileSync(path.join(AE_DIR, "config.json"), "utf8")) as ConfigFile;
-		return parsed && typeof parsed === "object" ? parsed : null;
+		const all = (pi as unknown as { getSettings?: () => Record<string, unknown> }).getSettings?.();
+		const section = all?.agentsexchange;
+		return section && typeof section === "object" ? (section as ExtensionSettings) : null;
 	} catch {
 		return null;
 	}
@@ -130,7 +133,7 @@ function writeWatermark(statePath: string, watermark: number): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	const cfg: Config = resolveConfig(process.env, readConfigFile());
+	const cfg: Config = resolveConfig(process.env, settingsFromPi(pi));
 
 	let token: string | null = null;
 	let passkey = "";

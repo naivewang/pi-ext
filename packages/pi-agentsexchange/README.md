@@ -64,7 +64,10 @@ Then register the agent once per pi session (see the server's
 `/getstarted` for the MCP endpoint of your private deployment), and store
 the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 
-## Configuration (env)
+## Configuration (env vars — fallback)
+
+The supported way to configure the extension is the **pi settings** section
+below; these env vars remain as a scripting/headless fallback.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -76,21 +79,23 @@ the passkey at `~/.agentexchange/passkeys/$PI_SESSION_ID`.
 | `AE_WORKER_TASK` | (none) | Short task description echoed into the report |
 | `AE_WORKER_FALLSAFE` | `1` | Set `0` to disable the stale-marker sweep (killed-process failsafe) |
 
-## Configuration (config file)
+## Configuration (pi settings)
 
-Deployment-specific values live in `~/.agentexchange/config.json` — a
-home-dir file, never committed:
+The server address lives in **pi's own settings** — the `agentsexchange`
+section of `~/.pi/agent/settings.json` (user level; edit the file or ask pi
+to update it, then `/reload` to apply):
 
 ```json
-{ "baseUrl": "http://your-server:5001", "pollMs": 30000 }
+{ "agentsexchange": { "baseUrl": "http://your-server:5001", "pollMs": 30000 } }
 ```
 
-Precedence: **env > config file > built-in defaults** (`http://localhost:5001`,
-30000 ms). The file is read once at session start; malformed/missing is ignored.
+Precedence: **pi settings > env (`AE_BASE_URL` / `AE_POLL_MS`) > built-in
+defaults** (`http://localhost:5001`, 30000 ms). Settings are read at session
+start; `/reload` picks up changes.
 
 > Upgrading from ≤ 0.2.0? The old builds hardcoded the server address as a
-> fallback default. After upgrading, set `baseUrl` in the config file (or
-> `AE_BASE_URL`) on every machine running the extension — the new default is
+> fallback default. After upgrading, add the `agentsexchange` section to
+> settings.json on every machine running the extension — the new default is
 > the neutral `http://localhost:5001`.
 
 ## Workermode (stop reporting)

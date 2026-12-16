@@ -39,22 +39,22 @@ export const DEFAULT_POLL_MS = 30_000;
 // Config
 // ---------------------------------------------------------------------------
 
-/** Deployment config file (~/.agentexchange/config.json); all fields optional. */
-export interface ConfigFile {
+/** Extension settings section from pi settings.json: { "agentsexchange": { ... } }. */
+export interface ExtensionSettings {
 	baseUrl?: string;
 	pollMs?: number;
 }
 
 /**
  * resolveConfig resolves the extension's settings. Precedence:
- *   env   AE_BASE_URL / AE_POLL_MS
- *   file  config.json (baseUrl / pollMs)
- *   built-in defaults (DEFAULT_BASE / DEFAULT_POLL_MS)
+ *   pi settings  settings.json "agentsexchange" section (baseUrl / pollMs)
+ *   env          AE_BASE_URL / AE_POLL_MS (scripting/headless fallback)
+ *   built-in     DEFAULT_BASE / DEFAULT_POLL_MS
  * Garbage/<=0 poll values fall back to the default.
  */
-export function resolveConfig(env: NodeJS.ProcessEnv, file?: ConfigFile | null): Config {
-	const base = (env.AE_BASE_URL || file?.baseUrl || DEFAULT_BASE).replace(/\/+$/, "");
-	const rawPoll = env.AE_POLL_MS || (file?.pollMs != null ? String(file.pollMs) : "");
+export function resolveConfig(env: NodeJS.ProcessEnv, settings?: ExtensionSettings | null): Config {
+	const base = (settings?.baseUrl || env.AE_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
+	const rawPoll = settings?.pollMs != null ? String(settings.pollMs) : env.AE_POLL_MS || "";
 	const raw = Number(rawPoll);
 	const pollMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_POLL_MS;
 	return { base, pollMs };

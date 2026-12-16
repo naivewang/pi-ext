@@ -38,25 +38,31 @@ test("resolveConfig defaults", () => {
 	assert.equal(c.pollMs, DEFAULT_POLL_MS);
 });
 
-test("resolveConfig prefers env over the config file", () => {
+test("resolveConfig prefers pi settings over env", () => {
 	const c = resolveConfig(
 		{ AE_BASE_URL: "https://env.example.com/", AE_POLL_MS: "5000" },
-		{ baseUrl: "https://file.example.com", pollMs: 9000 },
+		{ baseUrl: "https://settings.example.com", pollMs: 9000 },
 	);
-	assert.equal(c.base, "https://env.example.com");
-	assert.equal(c.pollMs, 5000);
-});
-
-test("resolveConfig falls back to the config file", () => {
-	const c = resolveConfig({}, { baseUrl: "https://file.example.com/", pollMs: 9000 });
-	assert.equal(c.base, "https://file.example.com");
+	assert.equal(c.base, "https://settings.example.com");
 	assert.equal(c.pollMs, 9000);
 });
 
-test("resolveConfig tolerates missing/garbage config file values", () => {
+test("resolveConfig falls back to env, then pi settings", () => {
+	// env used when the pi settings section is absent
+	const c1 = resolveConfig({ AE_BASE_URL: "https://env.example.com/" }, null);
+	assert.equal(c1.base, "https://env.example.com");
+	// pi settings used when env is absent
+	const c2 = resolveConfig({}, { baseUrl: "https://settings.example.com/", pollMs: 9000 });
+	assert.equal(c2.base, "https://settings.example.com");
+	assert.equal(c2.pollMs, 9000);
+});
+
+test("resolveConfig tolerates missing/garbage settings values", () => {
 	assert.equal(resolveConfig({}, null).base, DEFAULT_BASE);
 	assert.equal(resolveConfig({}, { baseUrl: "" }).base, DEFAULT_BASE);
 	assert.equal(resolveConfig({}, { pollMs: 0 }).pollMs, DEFAULT_POLL_MS);
+	// garbage settings.baseUrl falls through to env
+	assert.equal(resolveConfig({ AE_BASE_URL: "https://env.example.com" }, { baseUrl: "" }).base, "https://env.example.com");
 });
 
 test("resolveConfig trims trailing slashes and reads env", () => {

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
 	classifyLoginFailure,
 	describe,
+	extractPasskeyFromToolResult,
 	isSweepable,
 	nextWatermark,
 	parseWorkerArgs,
@@ -345,4 +346,32 @@ test("parseWorkerMarker: source 'command' round-trips", () => {
 		}),
 	);
 	assert.equal(m?.source, "command");
+});
+
+test("extractPasskeyFromToolResult: MCP CallToolResult shape", () => {
+	const pk = "a".repeat(64);
+	const result = {
+		content: [{ type: "text", text: JSON.stringify({ passkey: pk, warning: "shown once" }) }],
+	};
+	assert.equal(extractPasskeyFromToolResult(result), pk);
+});
+
+test("extractPasskeyFromToolResult: raw JSON string", () => {
+	const pk = "b".repeat(64);
+	assert.equal(extractPasskeyFromToolResult(JSON.stringify({ passkey: pk })), pk);
+});
+
+test("extractPasskeyFromToolResult: {text} wrapper with preamble", () => {
+	const pk = "c".repeat(64);
+	const result = { text: `done: ${JSON.stringify({ passkey: pk })} — store it now` };
+	assert.equal(extractPasskeyFromToolResult(result), pk);
+});
+
+test("extractPasskeyFromToolResult: no passkey-like content yields empty", () => {
+	assert.equal(extractPasskeyFromToolResult({ content: [{ type: "text", text: "permission denied" }] }), "");
+	assert.equal(extractPasskeyFromToolResult({ content: [{ type: "text", text: '{"name":"x"}' }] }), "");
+	assert.equal(extractPasskeyFromToolResult({ content: [{ type: "text", text: '{"passkey":"short"}' }] }), "");
+	assert.equal(extractPasskeyFromToolResult(null), "");
+	assert.equal(extractPasskeyFromToolResult(undefined), "");
+	assert.equal(extractPasskeyFromToolResult(42), "");
 });

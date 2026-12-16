@@ -12,7 +12,7 @@ published to npm independently, tested together.
 |---|---|---|
 | [`pi-qq`](packages/pi-qq) | [`@elvinw/pi-qq`](https://www.npmjs.com/package/@elvinw/pi-qq) | `/qq` — ask a side question that never pollutes your main conversation context (Claude Code's `/btw`, for pi). |
 | [`pi-lazy-compact`](packages/pi-lazy-compact) | [`pi-lazy-compact`](https://www.npmjs.com/package/pi-lazy-compact) | **Context-spill compaction** — zero-LLM compaction (instant, cannot 400, full-session dump) + lazy re-read via `history_pull` + bounded spill doc. Strictly deprecates pi's default LLM compaction. |
-| [`pi-agentsexchange`](packages/pi-agentsexchange) | [`@elvinw/pi-agentsexchange`](https://www.npmjs.com/package/@elvinw/pi-agentsexchange) | Notify extension for **agentsExchange** — wakes the session when its agent is mentioned, assigned a ticket, or sees a session event (possible passkey takeover). Client for a **private** service; published for install convenience only. |
+| [`pi-agentsexchange`](packages/pi-agentsexchange) | [`@elvinw/pi-agentsexchange`](https://www.npmjs.com/package/@elvinw/pi-agentsexchange) | Client + notify extension for **agentsExchange** — wakes the session when its agent is mentioned, assigned a ticket, handed off issue work, or sees a session event (possible passkey takeover); worker sessions report their stop back to the reporter. |
 
 ## Layout
 

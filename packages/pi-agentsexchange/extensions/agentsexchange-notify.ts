@@ -36,6 +36,7 @@ import type { TSchema } from "typebox";
 import {
 	classifyLoginFailure,
 	describe,
+	extractPasskeyFromToolResult,
 	isSweepable,
 	nextWatermark,
 	parseWorkerConfig,
@@ -714,6 +715,31 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", async (event) => {
 		const t = assistantText(event.message);
 		if (t) lastRunText = t;
+	});
+
+	// Auto-save freshly issued passkeys (register / recover_passkey): the
+	// agent never hand-copies credentials. The tool result carries the
+	// passkey exactly once; we write it to this session's passkey file and
+	// poll immediately, so recovery is ONE tool call — no shell step, no
+	// restart. Every failure here is silent: credential handling must never
+	// break the tool flow (the manual save path keeps working).
+	const PASSKEY_TOOLS = /(^|__)register$|(^|__)recover_passkey$/;
+	pi.on("tool_execution_end", async (event) => {
+		try {
+			if (event.isError || !PASSKEY_TOOLS.test(event.toolName || "")) return;
+			const pk = extractPasskeyFromToolResult(event.result);
+			if (!pk || !sessionId) return;
+			const dir = path.join(AE_DIR, "passkeys");
+			fs.mkdirSync(dir, { recursive: true });
+			const file = path.join(dir, sessionId);
+			fs.writeFileSync(file, pk, { mode: 0o600 });
+			announce(
+				`agentsExchange: passkey auto-saved to ${file} — logging in now; the tray flips on the next poll.`,
+			);
+			void poll();
+		} catch {
+			/* silent by design — see above */
+		}
 	});
 
 	pi.on("session_start", async (_event, ctx) => {

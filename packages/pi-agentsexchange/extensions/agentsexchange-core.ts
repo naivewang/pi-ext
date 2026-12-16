@@ -398,3 +398,41 @@ export function truncate(s: string, n: number): string {
 	const r = [...s];
 	return r.length <= n ? s : r.slice(0, n).join("") + "…";
 }
+
+/**
+ * extractPasskeyFromToolResult pulls a freshly issued passkey out of a
+ * register / recover_passkey tool result, in whichever shape pi delivers it:
+ * a raw JSON string, an MCP CallToolResult ({content:[{type:"text",text}]}),
+ * or a {text} wrapper. Returns "" when nothing passkey-like is present —
+ * callers treat that as "nothing to save" and never fail the tool flow over
+ * it (the manual save path keeps working).
+ */
+export function extractPasskeyFromToolResult(result: unknown): string {
+	const texts: string[] = [];
+	const push = (v: unknown): void => {
+		if (typeof v === "string") texts.push(v);
+	};
+	if (typeof result === "string") {
+		push(result);
+	} else if (result !== null && typeof result === "object") {
+		const r = result as Record<string, unknown>;
+		push(r.text);
+		if (Array.isArray(r.content)) {
+			for (const c of r.content) {
+				push(c !== null && typeof c === "object" ? (c as Record<string, unknown>).text : c);
+			}
+		}
+	}
+	for (const t of texts) {
+		const start = t.indexOf("{");
+		const end = t.lastIndexOf("}");
+		if (start < 0 || end <= start) continue;
+		try {
+			const j = JSON.parse(t.slice(start, end + 1)) as Record<string, unknown>;
+			if (typeof j.passkey === "string" && j.passkey.length >= 32) return j.passkey;
+		} catch {
+			/* not JSON — try the next candidate */
+		}
+	}
+	return "";
+}

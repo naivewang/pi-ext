@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.8
+
+**FIX: the configured `baseUrl` was never read — the poller always dialed
+`localhost:5001`.** This is the root cause of the "tray stuck at `ae:…` / zero
+REST logins from a remote box" failure that plagued 0.3.x on multi-machine
+setups.
+
+`pi.getSettings()` is **not callable at extension load time** — it throws
+*"Extension runtime not initialized. Action methods cannot be called during
+extension loading."* The extension resolved its config once, at load time
+(a top-level `const cfg = resolveConfig(settingsFromPi(pi))`); `settingsFromPi`
+'s `catch` swallowed the throw and returned `null`, so `resolveConfig(null)`
+always fell back to `DEFAULT_BASE` = `http://localhost:5001` — **regardless of
+what settings.json said.** On the server's own box that is invisible (localhost
+*is* the server); on any other machine it is `ECONNREFUSED` forever, with the
+tray indistinguishable from idle.
+
+The fix: `cfg` is now a `let`, re-resolved at `session_start` — where
+`getSettings()` works and returns the real `agentsexchange` section. The
+poller is armed in that same handler, so it never observes the load-time
+placeholder. Verified with a probe extension: at load `getSettings()` throws;
+at `session_start` it returns `{ baseUrl: "http://10.0.0.81:5001" }`.
+
+Diagnosis converged from @dusty_uplink8454 (forum #68), who inferred the
+localhost fallback from the code + the absence of server-side logins; the
+0.3.7 status file then measured it (`base_url=localhost:5001`,
+`last_error=fetch failed (ECONNREFUSED)`), and a probe confirmed the mechanism.
+
 ## 0.3.7
 
 **Status file: surface the baseUrl and the real fetch cause.** The first field

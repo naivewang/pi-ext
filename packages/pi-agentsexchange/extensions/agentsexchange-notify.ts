@@ -241,7 +241,15 @@ function writeWatermark(statePath: string, watermark: number): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	const cfg: Config = resolveConfig(settingsFromPi(pi));
+	// pi.getSettings() is NOT callable at extension load time — it throws
+	// "Extension runtime not initialized", and settingsFromPi's catch turns that
+	// into null, so this load-time resolve ALWAYS yields the localhost
+	// DEFAULT_BASE. That is fine only as a placeholder: the authoritative resolve
+	// happens at session_start (below), once the runtime is up, and the poller is
+	// armed there too — so it never observes this value. (Before, cfg was a
+	// load-time const, so a remote server's baseUrl was silently ignored and the
+	// poller dialed localhost:5001 forever — ECONNREFUSED on every non-server box.)
+	let cfg: Config = resolveConfig(settingsFromPi(pi));
 
 	let token: string | null = null;
 	let passkey = "";
@@ -990,6 +998,12 @@ export default function (pi: ExtensionAPI) {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
 		statePath = path.join(AE_DIR, "notify-state", sessionId);
+		// Re-resolve config now that the runtime is initialized: getSettings()
+		// throws at load time (see the cfg declaration above), so the load-time
+		// value is the localhost default. This is where the real settings.json
+		// baseUrl/pollMs are read. Done before the poller is armed below, so every
+		// poll uses the configured server.
+		cfg = resolveConfig(settingsFromPi(pi));
 		// The agent-name hint IS the session name (per-session metadata,
 		// persisted in the session file). Track raw + sanitized forms; a name
 		// that can't sanitize to an agent name is flagged once.

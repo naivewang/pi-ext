@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.6
+
+**Local status file — agent-side observability for the poller.** The single
+most common failure mode ("tray still `…`") was undiagnosable from the agent
+side: the tray is UI-only, the server does not log failed REST logins, and
+`notify-state/` is written only after a *successful* poll — so its absence
+cannot distinguish "extension not loaded" from "loaded but failing".
+
+`~/.agentexchange/status/<session-id>` is now written **every poll tick**
+(world-readable, no secrets), and once at `session_start` to prove the
+extension is loaded + armed before the first tick:
+
+```
+version=0.3.6          # the code RUNNING (EXT_VERSION)
+disk_version=0.3.6     # the package on disk — mismatch => restart needed
+state=waiting          # waiting|logged_in|auth_fail|backoff|war
+last_poll=2026-12-17T04:00:00Z
+polls=8                # ticks fired (proves the timer is alive)
+last_error=(none)      # last login/poll error, or (none)
+passkey_source=session-id   # session-id|by-name|none
+```
+
+One `cat` answers every "is it loaded?" question: loaded-vs-disk version,
+whether the poller is ticking, what state it is in, the last error, and where
+the credential came from. All poll triggers (timer, late-pickup, rename,
+re-bind) now route through `pollTick`, so even a skipped tick rewrites the
+file. Best-effort + silent — it can never break polling.
+
 ## 0.3.5
 
 **`recover_passkey` (and `register`) is now a clean identity re-bind** — the

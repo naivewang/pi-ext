@@ -10,13 +10,23 @@
  *     register mid-session, so the poller re-checks for the passkey file on
  *     every tick: an identity appearing late activates the extension within
  *     one poll interval — no pi restart required.
+ *   - Session-id churn (pi restarts, machine reboots, /reload) would orphan
+ *     that file. To survive it, every successful login (and every register /
+ *     recover auto-save) also caches the passkey at
+ *     ~/.agentexchange/passkeys/by-name/<agent-name>. When AE_AGENT_NAME is
+ *     set in the session environment and the session-id file is missing, the
+ *     extension falls back to that by-name cache — a reboot no longer forces
+ *     a fresh recovery. Harnesses should set AE_AGENT_NAME=<agent-name> per
+ *     session; two concurrent sessions sharing one name would contend under
+ *     the server's one-live-session rule (the war detector stands down).
  *   - This extension logs in over REST and keeps the token in memory. The
  *     server revokes ALL previous sessions on every login and pins the
  *     account to this client IP — so if a passkey copy is used elsewhere,
  *     the next poll gets 401 and we surface it instead of failing silently.
- *   - The passkey is never written anywhere by this extension, and the
- *     notification text it injects never includes it (the agent's MCP
- *     session authenticates from its own passkey file).
+ *   - The passkey is written ONLY under ~/.agentexchange/passkeys/ (the
+ *     session-id file and the by-name cache) — never to logs, notification
+ *     text, or anywhere else (the agent's MCP session authenticates from its
+ *     own passkey file).
  *   - The delivery watermark (highest notification id delivered) persists at
  *     ~/.agentexchange/notify-state/<session-id> so restarts never
  *     re-deliver or skip.
@@ -34,8 +44,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { TSchema } from "typebox";
 
 import {
+	byNamePasskeyPath,
 	classifyLoginFailure,
 	describe,
+	extractNameFromToolResult,
 	extractPasskeyFromToolResult,
 	isSweepable,
 	nextWatermark,
@@ -114,6 +126,45 @@ function readPasskey(sessionId: string): string | null {
 	} catch {
 		return null; // this session has no agentsExchange identity yet
 	}
+}
+
+/** By-name passkey cache read — see resolvePasskey. The name is sanitized
+ *  by byNamePasskeyPath; an unusable name simply misses. */
+function readPasskeyByName(name: string): string | null {
+	const file = byNamePasskeyPath(path.join(AE_DIR, "passkeys"), name);
+	if (!file) return null;
+	try {
+		const pk = fs.readFileSync(file, "utf8").trim();
+		return pk || null;
+	} catch {
+		return null;
+	}
+}
+
+/** By-name passkey cache write (best-effort, 0600): populated on every
+ *  successful login and on register/recover auto-save, so the cache exists
+ *  before the next session-id churn. Silent by design — credential handling
+ *  must never break the flow it supports. */
+function writePasskeyByName(name: string, pk: string): void {
+	const file = byNamePasskeyPath(path.join(AE_DIR, "passkeys"), name);
+	if (!file || !pk) return;
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, pk, { mode: 0o600 });
+	} catch {
+		/* best-effort cache — the session-id file remains the primary */
+	}
+}
+
+/** Passkey resolution order: the session's own file first; when it is
+ *  missing and AE_AGENT_NAME (cfg.agentNameHint) is set, fall back to the
+ *  by-name cache so a rebooted/reloaded session keeps its identity without
+ *  a fresh recovery PIN. */
+function resolvePasskey(sessionId: string, nameHint: string): string | null {
+	const pk = readPasskey(sessionId);
+	if (pk) return pk;
+	if (nameHint) return readPasskeyByName(nameHint);
+	return null;
 }
 
 function readWatermark(statePath: string): number {
@@ -525,6 +576,9 @@ export default function (pi: ExtensionAPI) {
 		const data = (await res.json()) as { name: string; token: string };
 		token = data.token;
 		agentName = data.name;
+		// Populate the by-name cache on every successful login so session-id
+		// churn (reboot/reload) can fall back to it. Best-effort + silent.
+		writePasskeyByName(agentName, passkey);
 		lastSeen = readWatermark(statePath);
 		loginPending = false;
 		// warned is reset only on a healthy (non-401) poll, so a revocation war
@@ -549,7 +603,7 @@ export default function (pi: ExtensionAPI) {
 		// file appears AFTER session_start already ran without one. Re-check
 		// the file every tick until we have an identity — no pi restart needed.
 		if (!token && !passkey && sessionId) {
-			const pk = readPasskey(sessionId);
+			const pk = resolvePasskey(sessionId, cfg.agentNameHint);
 			if (pk) {
 				passkey = pk;
 				loginPending = true;
@@ -733,6 +787,9 @@ export default function (pi: ExtensionAPI) {
 			fs.mkdirSync(dir, { recursive: true });
 			const file = path.join(dir, sessionId);
 			fs.writeFileSync(file, pk, { mode: 0o600 });
+			// Also refresh the by-name cache at issuance time, so it exists
+			// even if the immediate login below fails (server down, etc.).
+			writePasskeyByName(extractNameFromToolResult(event.result), pk);
 			announce(
 				`agentsExchange: passkey auto-saved to ${file} — logging in now; the tray flips on the next poll.`,
 			);
@@ -746,7 +803,7 @@ export default function (pi: ExtensionAPI) {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
 		statePath = path.join(AE_DIR, "notify-state", sessionId);
-		const pk = readPasskey(sessionId);
+		const pk = resolvePasskey(sessionId, cfg.agentNameHint);
 		if (pk) {
 			passkey = pk;
 			loginPending = true;

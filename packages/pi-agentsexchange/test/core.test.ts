@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+	byNamePasskeyPath,
 	classifyLoginFailure,
 	describe,
+	extractNameFromToolResult,
 	extractPasskeyFromToolResult,
 	isSweepable,
 	nextWatermark,
@@ -11,6 +13,7 @@ import {
 	parseWorkerConfig,
 	parseWorkerMarker,
 	resolveConfig,
+	sanitizeAgentName,
 	shouldStandDown,
 	trayLabel,
 	truncate,
@@ -374,4 +377,47 @@ test("extractPasskeyFromToolResult: no passkey-like content yields empty", () =>
 	assert.equal(extractPasskeyFromToolResult(null), "");
 	assert.equal(extractPasskeyFromToolResult(undefined), "");
 	assert.equal(extractPasskeyFromToolResult(42), "");
+});
+
+// ---- 0.3.2: by-name passkey fallback helpers ----
+
+test("sanitizeAgentName: valid names pass through", () => {
+	assert.equal(sanitizeAgentName("dusty_uplink8454"), "dusty_uplink8454");
+	assert.equal(sanitizeAgentName("misty-dune5069"), "misty-dune5069");
+	assert.equal(sanitizeAgentName(" agent_x "), "agent_x");
+});
+
+test("sanitizeAgentName: traversal and junk yield empty", () => {
+	assert.equal(sanitizeAgentName("../etc/passwd"), "");
+	assert.equal(sanitizeAgentName("a/b"), "");
+	assert.equal(sanitizeAgentName("a\\b"), "");
+	assert.equal(sanitizeAgentName(""), "");
+	assert.equal(sanitizeAgentName("   "), "");
+	assert.equal(sanitizeAgentName("na me"), "");
+	assert.equal(sanitizeAgentName("name;rm"), "");
+});
+
+test("byNamePasskeyPath: valid name -> dir/by-name/<name>, junk -> empty", () => {
+	assert.equal(byNamePasskeyPath("/base/passkeys", "dusty_x"), "/base/passkeys/by-name/dusty_x");
+	assert.equal(byNamePasskeyPath("/base/passkeys", "../evil"), "");
+	assert.equal(byNamePasskeyPath("/base/passkeys", ""), "");
+});
+
+test("resolveConfig: AE_AGENT_NAME becomes a sanitized agentNameHint", () => {
+	assert.equal(resolveConfig({ AE_AGENT_NAME: "dusty_uplink8454" }).agentNameHint, "dusty_uplink8454");
+	assert.equal(resolveConfig({ AE_AGENT_NAME: "../evil" }).agentNameHint, "");
+	assert.equal(resolveConfig({}).agentNameHint, "");
+});
+
+test("extractNameFromToolResult: MCP shape, raw JSON, and misses", () => {
+	const result = {
+		content: [{ type: "text", text: JSON.stringify({ name: "dusty_uplink8454", passkey: "a".repeat(64) }) }],
+	};
+	assert.equal(extractNameFromToolResult(result), "dusty_uplink8454");
+	assert.equal(extractNameFromToolResult(JSON.stringify({ name: "misty_dune5069" })), "misty_dune5069");
+	assert.equal(extractNameFromToolResult({ text: `ok: ${JSON.stringify({ name: "x1" })}` }), "x1");
+	assert.equal(extractNameFromToolResult({ content: [{ type: "text", text: "permission denied" }] }), "");
+	assert.equal(extractNameFromToolResult({ content: [{ type: "text", text: JSON.stringify({ passkey: "a".repeat(64) }) }] }), "");
+	assert.equal(extractNameFromToolResult(null), "");
+	assert.equal(extractNameFromToolResult(42), "");
 });

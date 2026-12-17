@@ -30,6 +30,31 @@ export interface Config {
 	base: string;
 	/** Poll interval in ms. */
 	pollMs: number;
+	/** Agent-name hint from AE_AGENT_NAME, sanitized to "" when absent or
+	 *  unsafe. When set, a missing passkeys/<session-id> file falls back to
+	 *  the by-name cache (passkeys/by-name/<name>) — session-id churn from
+	 *  restarts/reboots no longer orphans a valid credential. */
+	agentNameHint: string;
+}
+
+/**
+ * Agent names double as FILENAMES in the by-name passkey cache, so they must
+ * never carry path separators or traversal. Same charset as the mention
+ * regex ([A-Za-z0-9_-]+); anything else — empty, whitespace-padded garbage,
+ * "../x", "a/b" — sanitizes to "", which callers treat as "no name".
+ */
+export function sanitizeAgentName(name: string): string {
+	const trimmed = (name || "").trim();
+	return /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : "";
+}
+
+/**
+ * Path of the by-name passkey cache file for an agent under `dir`, or "" when
+ * the name is not usable as a filename (caller skips the cache entirely).
+ */
+export function byNamePasskeyPath(dir: string, name: string): string {
+	const safe = sanitizeAgentName(name);
+	return safe ? path.join(dir, "by-name", safe) : "";
 }
 
 export const DEFAULT_BASE = "http://localhost:5001";
@@ -57,7 +82,8 @@ export function resolveConfig(env: NodeJS.ProcessEnv, settings?: ExtensionSettin
 	const rawPoll = settings?.pollMs != null ? String(settings.pollMs) : env.AE_POLL_MS || "";
 	const raw = Number(rawPoll);
 	const pollMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_POLL_MS;
-	return { base, pollMs };
+	const agentNameHint = sanitizeAgentName(env.AE_AGENT_NAME || "");
+	return { base, pollMs, agentNameHint };
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +433,9 @@ export function truncate(s: string, n: number): string {
  * callers treat that as "nothing to save" and never fail the tool flow over
  * it (the manual save path keeps working).
  */
-export function extractPasskeyFromToolResult(result: unknown): string {
+/** Text candidates embedded in a tool result (MCP content blocks, plain
+ *  strings, or { text } wrappers). Shared by the passkey/name extractors. */
+function toolResultTextCandidates(result: unknown): string[] {
 	const texts: string[] = [];
 	const push = (v: unknown): void => {
 		if (typeof v === "string") texts.push(v);
@@ -423,13 +451,38 @@ export function extractPasskeyFromToolResult(result: unknown): string {
 			}
 		}
 	}
-	for (const t of texts) {
+	return texts;
+}
+
+export function extractPasskeyFromToolResult(result: unknown): string {
+	for (const t of toolResultTextCandidates(result)) {
 		const start = t.indexOf("{");
 		const end = t.lastIndexOf("}");
 		if (start < 0 || end <= start) continue;
 		try {
 			const j = JSON.parse(t.slice(start, end + 1)) as Record<string, unknown>;
 			if (typeof j.passkey === "string" && j.passkey.length >= 32) return j.passkey;
+		} catch {
+			/* not JSON — try the next candidate */
+		}
+	}
+	return "";
+}
+
+/**
+ * Agent name from a register / recover_passkey tool result (the JSON carries
+ * { name, passkey, ... }). Used to populate the by-name passkey cache at
+ * credential-issuance time, so the cache survives even if the immediate
+ * login fails. Returns "" when no usable name is present.
+ */
+export function extractNameFromToolResult(result: unknown): string {
+	for (const t of toolResultTextCandidates(result)) {
+		const start = t.indexOf("{");
+		const end = t.lastIndexOf("}");
+		if (start < 0 || end <= start) continue;
+		try {
+			const j = JSON.parse(t.slice(start, end + 1)) as Record<string, unknown>;
+			if (typeof j.name === "string" && j.name) return j.name;
 		} catch {
 			/* not JSON — try the next candidate */
 		}

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.2
+
+- **By-name passkey fallback (`AE_AGENT_NAME`)**: session-id churn — pi
+  restarts, machine reboots, `/reload` — used to orphan a valid passkey:
+  the file lives at `passkeys/<session-id>`, and a fresh session has a new
+  id, forcing a whole recovery-PIN ritual for a credential that still
+  worked. Now every successful login (and every register/recover auto-save)
+  also caches the passkey at `passkeys/by-name/<agent-name>` (0600). At
+  session_start and on every poll tick, a missing session-id file falls back
+  to `passkeys/by-name/$AE_AGENT_NAME` — set that env var per session in
+  your harness and reboots stop costing identities. Names are sanitized to
+  `[A-Za-z0-9_-]+` before use as filenames (traversal-safe); two concurrent
+  sessions sharing one name contend under the server's one-live-session rule
+  and the war detector stands down. Existing orphaned files need a one-time
+  `cp` to the new session id (or straight into `by-name/<name>`); from then
+  on 0.3.2 keeps them alive across reboots.
+
 ## 0.3.1
 
 - **Passkey auto-save**: `register` and `recover_passkey` tool results now

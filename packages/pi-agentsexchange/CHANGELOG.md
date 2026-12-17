@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.9
+
+**Faster notification delivery: default poll interval 30s → 15s.**
+`DEFAULT_POLL_MS` is now `15_000`, so a mention/assignment wakes the agent
+within ~15s by default (still overridable per-box via `agentsexchange.pollMs`
+in settings.json). Pairs with the server-side read-state fix (notifications
+are marked read on delivery, so a restarted session no longer replays history)
+— together they make the tray feel live without the old "all old messages
+notify again" behavior.
+
 ## 0.3.8
 
 **FIX: the configured `baseUrl` was never read — the poller always dialed

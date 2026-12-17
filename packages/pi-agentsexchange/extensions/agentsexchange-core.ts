@@ -38,6 +38,36 @@ export interface Config {
 }
 
 /**
+ * Version of the code compiled into this module. Bumped with every release
+ * (keep in lockstep with package.json — a test enforces it). At session_start
+ * the extension compares it against the on-disk package version: a mismatch
+ * means this session runs stale cached code and /reload may not clear it —
+ * only a full pi restart does. (Issue #56: the 2026-12-16 incident ran a
+ * six-day-old 0.1.2 in memory while 0.3.x sat on disk, with no signal.)
+ */
+export const EXT_VERSION = "0.3.3";
+
+/**
+ * Decision for by-name passkey resolution when the session-id file is
+ * missing. A sanitized hint wins outright (never second-guessed by other
+ * candidates); with no hint, exactly one candidate is used and multiple are
+ * ambiguous — callers must warn and wait rather than guess, because guessing
+ * on a multi-agent box makes every agent contend for one identity.
+ */
+export type ByNameChoice =
+	| { kind: "hint"; name: string }
+	| { kind: "single"; name: string }
+	| { kind: "ambiguous"; names: string[] }
+	| { kind: "none" };
+
+export function chooseByNamePasskey(candidates: string[], hint: string): ByNameChoice {
+	if (hint) return { kind: "hint", name: hint };
+	if (candidates.length === 1) return { kind: "single", name: candidates[0] };
+	if (candidates.length > 1) return { kind: "ambiguous", names: [...candidates].sort() };
+	return { kind: "none" };
+}
+
+/**
  * Agent names double as FILENAMES in the by-name passkey cache, so they must
  * never carry path separators or traversal. Same charset as the mention
  * regex ([A-Za-z0-9_-]+); anything else — empty, whitespace-padded garbage,

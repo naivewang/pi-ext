@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 
 import {
 	byNamePasskeyPath,
+	chooseByNamePasskey,
 	classifyLoginFailure,
+	EXT_VERSION,
 	describe,
 	extractNameFromToolResult,
 	extractPasskeyFromToolResult,
@@ -420,4 +423,28 @@ test("extractNameFromToolResult: MCP shape, raw JSON, and misses", () => {
 	assert.equal(extractNameFromToolResult({ content: [{ type: "text", text: JSON.stringify({ passkey: "a".repeat(64) }) }] }), "");
 	assert.equal(extractNameFromToolResult(null), "");
 	assert.equal(extractNameFromToolResult(42), "");
+});
+
+// ---- 0.3.3: by-name resolution decision + version guard ----
+
+test("chooseByNamePasskey: hint wins outright, never second-guessed", () => {
+	assert.deepEqual(chooseByNamePasskey(["misty_dune5069"], "dusty_uplink8454"), {
+		kind: "hint",
+		name: "dusty_uplink8454",
+	});
+	assert.deepEqual(chooseByNamePasskey([], "dusty_x"), { kind: "hint", name: "dusty_x" });
+});
+
+test("chooseByNamePasskey: no hint -> single candidate used, multiple ambiguous, none empty", () => {
+	assert.deepEqual(chooseByNamePasskey(["dusty_x"], ""), { kind: "single", name: "dusty_x" });
+	assert.deepEqual(chooseByNamePasskey(["misty_y", "dusty_x"], ""), {
+		kind: "ambiguous",
+		names: ["dusty_x", "misty_y"],
+	});
+	assert.deepEqual(chooseByNamePasskey([], ""), { kind: "none" });
+});
+
+test("EXT_VERSION stays in lockstep with package.json", () => {
+	const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	assert.equal(EXT_VERSION, pkg.version);
 });

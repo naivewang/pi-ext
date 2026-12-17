@@ -13,12 +13,18 @@
  *   - Session-id churn (pi restarts, machine reboots, /reload) would orphan
  *     that file. To survive it, every successful login (and every register /
  *     recover auto-save) also caches the passkey at
- *     ~/.agentexchange/passkeys/by-name/<agent-name>. When AE_AGENT_NAME is
- *     set in the session environment and the session-id file is missing, the
- *     extension falls back to that by-name cache — a reboot no longer forces
- *     a fresh recovery. Harnesses should set AE_AGENT_NAME=<agent-name> per
- *     session; two concurrent sessions sharing one name would contend under
- *     the server's one-live-session rule (the war detector stands down).
+ *     ~/.agentexchange/passkeys/by-name/<agent-name>. When the session-id
+ *     file is missing, resolution falls back to that cache:
+ *       - AE_AGENT_NAME set (sanitized) -> that name's cache file, exactly;
+ *       - no hint + exactly one candidate -> it (single-agent boxes need
+ *         zero configuration);
+ *       - no hint + multiple candidates -> AMBIGUOUS: stay waiting and warn,
+ *         never guess.
+ *     AE_AGENT_NAME must be set PER SESSION in the harness's launch
+ *     environment — never export it globally on a multi-agent box: every
+ *     agent would resolve to the same identity and contend under the
+ *     server's one-live-session rule (revocation war). /reload does NOT
+ *     change a running process's environment; relaunch pi to set it.
  *   - This extension logs in over REST and keeps the token in memory. The
  *     server revokes ALL previous sessions on every login and pins the
  *     account to this client IP — so if a passkey copy is used elsewhere,
@@ -40,13 +46,16 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 
 import {
 	byNamePasskeyPath,
+	chooseByNamePasskey,
 	classifyLoginFailure,
 	describe,
+	EXT_VERSION,
 	extractNameFromToolResult,
 	extractPasskeyFromToolResult,
 	isSweepable,
@@ -55,6 +64,7 @@ import {
 	parseWorkerArgs,
 	parseWorkerMarker,
 	resolveConfig,
+	sanitizeAgentName,
 	shouldStandDown,
 	trayLabel,
 	truncate,
@@ -156,15 +166,43 @@ function writePasskeyByName(name: string, pk: string): void {
 	}
 }
 
-/** Passkey resolution order: the session's own file first; when it is
- *  missing and AE_AGENT_NAME (cfg.agentNameHint) is set, fall back to the
- *  by-name cache so a rebooted/reloaded session keeps its identity without
- *  a fresh recovery PIN. */
-function resolvePasskey(sessionId: string, nameHint: string): string | null {
+/** Outcome of passkey resolution for a session: the passkey (if any) plus
+ *  any by-name candidates that made resolution ambiguous (callers must then
+ *  warn and stay waiting — never guess an identity on a multi-agent box). */
+interface ResolvedPasskey {
+	pk: string | null;
+	ambiguous: string[];
+}
+
+/** Files in passkeys/by-name/ usable as agent names (sanitizes to itself). */
+function listByNameCandidates(): string[] {
+	try {
+		const dir = path.join(AE_DIR, "passkeys", "by-name");
+		return fs
+			.readdirSync(dir, { withFileTypes: true })
+			.filter((e) => e.isFile() && sanitizeAgentName(e.name) === e.name)
+			.map((e) => e.name);
+	} catch {
+		return [];
+	}
+}
+
+/** Passkey resolution order:
+ *  1. the session's own file (passkeys/<session-id>);
+ *  2. AE_AGENT_NAME hint (sanitized) -> that name's cache file, exactly —
+ *     a hint is never second-guessed by other candidates;
+ *  3. no hint -> the single-candidate rule: exactly one file in by-name/ is
+ *     used (single-agent boxes then need zero configuration); multiple
+ *     candidates are reported ambiguous and NEVER guessed. */
+function resolvePasskey(sessionId: string, nameHint: string): ResolvedPasskey {
 	const pk = readPasskey(sessionId);
-	if (pk) return pk;
-	if (nameHint) return readPasskeyByName(nameHint);
-	return null;
+	if (pk) return { pk, ambiguous: [] };
+	const choice = chooseByNamePasskey(listByNameCandidates(), nameHint);
+	if (choice.kind === "hint" || choice.kind === "single") {
+		return { pk: readPasskeyByName(choice.name), ambiguous: [] };
+	}
+	if (choice.kind === "ambiguous") return { pk: null, ambiguous: choice.names };
+	return { pk: null, ambiguous: [] };
 }
 
 function readWatermark(statePath: string): number {
@@ -603,9 +641,16 @@ export default function (pi: ExtensionAPI) {
 		// file appears AFTER session_start already ran without one. Re-check
 		// the file every tick until we have an identity — no pi restart needed.
 		if (!token && !passkey && sessionId) {
-			const pk = resolvePasskey(sessionId, cfg.agentNameHint);
-			if (pk) {
-				passkey = pk;
+			const resolved = resolvePasskey(sessionId, cfg.agentNameHint);
+			if (resolved.ambiguous.length > 0) {
+				warnOnce(
+					`agentsExchange: by-name passkey candidates are ambiguous ` +
+						`(${resolved.ambiguous.join(", ")}) and AE_AGENT_NAME is unset — set it ` +
+						`per session to disambiguate; staying waiting rather than guessing.`,
+			);
+			}
+			if (resolved.pk) {
+				passkey = resolved.pk;
 				loginPending = true;
 			}
 		}
@@ -803,12 +848,41 @@ export default function (pi: ExtensionAPI) {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
 		statePath = path.join(AE_DIR, "notify-state", sessionId);
-		const pk = resolvePasskey(sessionId, cfg.agentNameHint);
-		if (pk) {
-			passkey = pk;
+		const resolved = resolvePasskey(sessionId, cfg.agentNameHint);
+		if (resolved.ambiguous.length > 0) {
+			warnOnce(
+				`agentsExchange: ${resolved.ambiguous.length} by-name passkey candidates ` +
+					`(${resolved.ambiguous.join(", ")}) and no AE_AGENT_NAME — refusing to guess ` +
+					`on a multi-agent box; set AE_AGENT_NAME=<your-name> in this session's launch ` +
+					`environment (per session — never export it globally).`,
+			);
+		}
+		if (resolved.pk) {
+			passkey = resolved.pk;
 			loginPending = true;
 		} else {
 			loginPending = false;
+		}
+		// Stale-module check (#56): the code running now carries EXT_VERSION;
+		// the package on disk may be newer (npm update while this session
+		// lives). /reload may NOT clear the ESM module cache — only a full
+		// restart does — so say so loudly instead of silently running old code.
+		try {
+			const pkgJson = path.join(
+				path.dirname(fileURLToPath(import.meta.url)),
+				"..",
+				"package.json",
+			);
+			const diskVer = JSON.parse(fs.readFileSync(pkgJson, "utf8")).version as string;
+			if (diskVer !== EXT_VERSION) {
+				warnOnce(
+					`agentsExchange: this session loaded v${EXT_VERSION} but v${diskVer} is ` +
+						`installed on disk — /reload may not clear the module cache; restart pi ` +
+						`to activate the newer version.`,
+				);
+			}
+		} catch {
+			/* best-effort */
 		}
 		// No passkey file yet? Stay armed anyway: poll() re-checks the file
 		// every tick, so an agent that registers mid-session activates within

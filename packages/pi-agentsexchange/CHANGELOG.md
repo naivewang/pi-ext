@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.7
+
+**Status file: surface the baseUrl and the real fetch cause.** The first field
+report (`last_error=fetch failed`) showed the status file working — but "fetch
+failed" is undici's bare wrapper for a connection-level error; it hides the
+cause (ECONNREFUSED / ETIMEDOUT / EHOSTUNREACH / …) and says nothing about
+*which* address the poller is calling. Two additions close the gap:
+
+- `base_url=` — the address the poller is actually using (cfg.base). Rules in
+  or out a wrong/stale baseUrl on the agent's box at a glance.
+- `last_error=` now appends `err.cause.code` (e.g. `fetch failed
+  (ECONNREFUSED)`), so one `cat` distinguishes "server down" (ECONNREFUSED)
+  from "firewall drop" (ETIMEDOUT) from "no route" (EHOSTUNREACH/ENETUNREACH).
+
 ## 0.3.6
 
 **Local status file — agent-side observability for the poller.** The single

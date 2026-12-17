@@ -704,6 +704,7 @@ export default function (pi: ExtensionAPI) {
 			const body = [
 				`version=${EXT_VERSION}`,
 				`disk_version=${diskVersion || "?"}`,
+				`base_url=${cfg.base}`,
 				`state=${statusState()}`,
 				`last_poll=${new Date().toISOString()}`,
 				`polls=${pollCount}`,
@@ -758,7 +759,13 @@ export default function (pi: ExtensionAPI) {
 			try {
 				await apiLogin();
 			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
+				const e = err instanceof Error ? err : new Error(String(err));
+				// undici wraps connection-level failures as "fetch failed" with the
+				// real cause (ECONNREFUSED / ETIMEDOUT / EHOSTUNREACH / ENETUNREACH /
+				// ECONNRESET ...) in err.cause — surface it so the status file's
+				// last_error is actually diagnostic instead of a bare "fetch failed".
+				const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+				const msg = cause ? `${e.message} (${cause.code || cause.message})` : e.message;
 				lastError = msg;
 				if (msg.startsWith("auth:")) setTray("auth_fail");
 				if (msg.startsWith("auth:") && !warned) {

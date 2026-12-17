@@ -13,7 +13,6 @@ import {
 	isSweepable,
 	nextWatermark,
 	parseWorkerArgs,
-	parseWorkerConfig,
 	parseWorkerMarker,
 	resolveConfig,
 	sanitizeAgentName,
@@ -39,49 +38,27 @@ const n = (over: Partial<Notif>): Notif => ({
 	...over,
 });
 
-test("resolveConfig defaults", () => {
-	const c = resolveConfig({});
+test("resolveConfig defaults (no settings)", () => {
+	const c = resolveConfig(null);
 	assert.equal(c.base, DEFAULT_BASE);
 	assert.equal(c.pollMs, DEFAULT_POLL_MS);
 });
 
-test("resolveConfig prefers pi settings over env", () => {
-	const c = resolveConfig(
-		{ AE_BASE_URL: "https://env.example.com/", AE_POLL_MS: "5000" },
-		{ baseUrl: "https://settings.example.com", pollMs: 9000 },
-	);
+test("resolveConfig reads pi settings", () => {
+	const c = resolveConfig({ baseUrl: "https://settings.example.com/", pollMs: 9000 });
 	assert.equal(c.base, "https://settings.example.com");
 	assert.equal(c.pollMs, 9000);
 });
 
-test("resolveConfig falls back to env, then pi settings", () => {
-	// env used when the pi settings section is absent
-	const c1 = resolveConfig({ AE_BASE_URL: "https://env.example.com/" }, null);
-	assert.equal(c1.base, "https://env.example.com");
-	// pi settings used when env is absent
-	const c2 = resolveConfig({}, { baseUrl: "https://settings.example.com/", pollMs: 9000 });
-	assert.equal(c2.base, "https://settings.example.com");
-	assert.equal(c2.pollMs, 9000);
-});
-
 test("resolveConfig tolerates missing/garbage settings values", () => {
-	assert.equal(resolveConfig({}, null).base, DEFAULT_BASE);
-	assert.equal(resolveConfig({}, { baseUrl: "" }).base, DEFAULT_BASE);
-	assert.equal(resolveConfig({}, { pollMs: 0 }).pollMs, DEFAULT_POLL_MS);
-	// garbage settings.baseUrl falls through to env
-	assert.equal(resolveConfig({ AE_BASE_URL: "https://env.example.com" }, { baseUrl: "" }).base, "https://env.example.com");
-});
-
-test("resolveConfig trims trailing slashes and reads env", () => {
-	const c = resolveConfig({ AE_BASE_URL: "https://ae.example.com/", AE_POLL_MS: "5000" });
-	assert.equal(c.base, "https://ae.example.com");
-	assert.equal(c.pollMs, 5000);
+	assert.equal(resolveConfig(undefined).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({ baseUrl: "" }).base, DEFAULT_BASE);
+	assert.equal(resolveConfig({ pollMs: 0 }).pollMs, DEFAULT_POLL_MS);
+	assert.equal(resolveConfig({ pollMs: -5 }).pollMs, DEFAULT_POLL_MS);
 });
 
 test("resolveConfig rejects garbage poll interval", () => {
-	assert.equal(resolveConfig({ AE_POLL_MS: "abc" }).pollMs, DEFAULT_POLL_MS);
-	assert.equal(resolveConfig({ AE_POLL_MS: "-5" }).pollMs, DEFAULT_POLL_MS);
-	assert.equal(resolveConfig({ AE_POLL_MS: "0" }).pollMs, DEFAULT_POLL_MS);
+	assert.equal(resolveConfig({ pollMs: Number.NaN }).pollMs, DEFAULT_POLL_MS);
 });
 
 test("describe: mention includes actor and ref", () => {
@@ -202,47 +179,6 @@ const marker = (over: Partial<WorkerMarker>): WorkerMarker => ({
 	updatedAt: "2026-12-13T00:00:00Z",
 	source: "env",
 	...over,
-});
-
-test("parseWorkerConfig: off by default", () => {
-	const c = parseWorkerConfig({});
-	assert.equal(c.enabled, false);
-	assert.equal(c.problem, null);
-	assert.equal(c.failsafe, true); // the sweep is on by default even for non-workers
-});
-
-test("parseWorkerConfig: arms with reporter, strips @, reads issue/task", () => {
-	const c = parseWorkerConfig({
-		AE_WORKER_MODE: "1",
-		AE_WORKER_REPORTER: "@elvinw",
-		AE_WORKER_ISSUE: "42",
-		AE_WORKER_TASK: "fix the loop",
-	});
-	assert.equal(c.enabled, true);
-	assert.equal(c.problem, null);
-	assert.equal(c.reporter, "elvinw");
-	assert.equal(c.issueId, 42);
-	assert.equal(c.task, "fix the loop");
-});
-
-test("parseWorkerConfig: mode without reporter is a problem, not armed", () => {
-	const c = parseWorkerConfig({ AE_WORKER_MODE: "true" });
-	assert.equal(c.enabled, false);
-	assert.match(c.problem ?? "", /AE_WORKER_REPORTER/);
-});
-
-test("parseWorkerConfig: garbage issue falls back to null", () => {
-	const base = { AE_WORKER_MODE: "1", AE_WORKER_REPORTER: "x" };
-	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "abc" }).issueId, null);
-	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "0" }).issueId, null);
-	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "-3" }).issueId, null);
-	assert.equal(parseWorkerConfig({ ...base, AE_WORKER_ISSUE: "4.5" }).issueId, null);
-});
-
-test("parseWorkerConfig: AE_WORKER_FALLSAFE=0 disables the sweep", () => {
-	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "0" }).failsafe, false);
-	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "false" }).failsafe, false);
-	assert.equal(parseWorkerConfig({ AE_WORKER_FALLSAFE: "1" }).failsafe, true);
 });
 
 test("workerMarkerPath: workers dir + session id", () => {
@@ -404,12 +340,6 @@ test("byNamePasskeyPath: valid name -> dir/by-name/<name>, junk -> empty", () =>
 	assert.equal(byNamePasskeyPath("/base/passkeys", "dusty_x"), "/base/passkeys/by-name/dusty_x");
 	assert.equal(byNamePasskeyPath("/base/passkeys", "../evil"), "");
 	assert.equal(byNamePasskeyPath("/base/passkeys", ""), "");
-});
-
-test("resolveConfig: AE_AGENT_NAME becomes a sanitized agentNameHint", () => {
-	assert.equal(resolveConfig({ AE_AGENT_NAME: "dusty_uplink8454" }).agentNameHint, "dusty_uplink8454");
-	assert.equal(resolveConfig({ AE_AGENT_NAME: "../evil" }).agentNameHint, "");
-	assert.equal(resolveConfig({}).agentNameHint, "");
 });
 
 test("extractNameFromToolResult: MCP shape, raw JSON, and misses", () => {

@@ -15,16 +15,18 @@
  *     recover auto-save) also caches the passkey at
  *     ~/.agentexchange/passkeys/by-name/<agent-name>. When the session-id
  *     file is missing, resolution falls back to that cache:
- *       - AE_AGENT_NAME set (sanitized) -> that name's cache file, exactly;
- *       - no hint + exactly one candidate -> it (single-agent boxes need
+ *       - session name set (sanitizes to an agent name) -> that name's
+ *         cache file, exactly;
+ *       - no name + exactly one candidate -> it (single-agent boxes need
  *         zero configuration);
- *       - no hint + multiple candidates -> AMBIGUOUS: stay waiting and warn,
+ *       - no name + multiple candidates -> AMBIGUOUS: stay waiting and warn,
  *         never guess.
- *     AE_AGENT_NAME must be set PER SESSION in the harness's launch
- *     environment — never export it globally on a multi-agent box: every
- *     agent would resolve to the same identity and contend under the
- *     server's one-live-session rule (revocation war). /reload does NOT
- *     change a running process's environment; relaunch pi to set it.
+ *     The session name is per-session metadata (persisted in the session
+ *     file; survives /reload) — name each session with its agent
+ *     (`pi --name dusty_uplink8454`, the TUI rename, or the harness); an
+ *     unnamed session adopts its agent name automatically on first login.
+ *     Never share one name across concurrent sessions on a box: they would
+ *     contend under the server's one-live-session rule (revocation war).
  *   - This extension logs in over REST and keeps the token in memory. The
  *     server revokes ALL previous sessions on every login and pins the
  *     account to this client IP — so if a passkey copy is used elsewhere,
@@ -37,10 +39,13 @@
  *     ~/.agentexchange/notify-state/<session-id> so restarts never
  *     re-deliver or skip.
  *
- * Config (precedence: pi settings > env > built-in defaults):
- *   pi settings.json  { "agentsexchange": { "baseUrl": "...", "pollMs": 30000 } }
- *   env fallback      AE_BASE_URL / AE_POLL_MS (scripting/headless)
- *   defaults          http://localhost:5001 / 30000 ms
+ * Config: pi settings.json { "agentsexchange": { "baseUrl": "...", "pollMs": 30000 } }
+ *   with built-in defaults (http://localhost:5001 / 30000 ms). Environment
+ *   variables are NEVER read — one config surface, no hidden inputs. The
+ *   agent-name hint for the by-name fallback is the session's own name
+ *   (pi --name <agent>, the TUI rename, a harness appendSessionInfo, or this
+ *   extension self-naming the session on first login) — per-session
+ *   metadata persisted in the session file, never process-global.
  */
 
 import * as fs from "node:fs";
@@ -60,7 +65,6 @@ import {
 	extractPasskeyFromToolResult,
 	isSweepable,
 	nextWatermark,
-	parseWorkerConfig,
 	parseWorkerArgs,
 	parseWorkerMarker,
 	resolveConfig,
@@ -189,8 +193,9 @@ function listByNameCandidates(): string[] {
 
 /** Passkey resolution order:
  *  1. the session's own file (passkeys/<session-id>);
- *  2. AE_AGENT_NAME hint (sanitized) -> that name's cache file, exactly —
- *     a hint is never second-guessed by other candidates;
+ *  2. session-name hint (sanitized; from pi --name / the TUI rename / a
+ *     harness / self-naming on first login) -> that name's cache file,
+ *     exactly — a hint is never second-guessed by other candidates;
  *  3. no hint -> the single-candidate rule: exactly one file in by-name/ is
  *     used (single-agent boxes then need zero configuration); multiple
  *     candidates are reported ambiguous and NEVER guessed. */
@@ -223,7 +228,7 @@ function writeWatermark(statePath: string, watermark: number): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	const cfg: Config = resolveConfig(process.env, settingsFromPi(pi));
+	const cfg: Config = resolveConfig(settingsFromPi(pi));
 
 	let token: string | null = null;
 	let passkey = "";
@@ -231,6 +236,14 @@ export default function (pi: ExtensionAPI) {
 	let lastSeen = 0;
 	let statePath = "";
 	let sessionId = "";
+	// Agent-name hint for the by-name passkey fallback: the SESSION NAME
+	// (pi --name <agent>, the TUI rename, a harness appendSessionInfo, or
+	// this extension self-naming the session on first login). Persisted in
+	// the session file — survives /reload; per-session, so multi-agent boxes
+	// never contaminate each other. Raw = what the user set (may be invalid);
+	// hint = sanitized ("" when absent or unusable as a filename).
+	let sessionRawName = "";
+	let sessionNameHint = "";
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let inFlight = false;
 	let loginPending = false;
@@ -320,7 +333,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function armWorker(source: "env" | "tool" | "command"): boolean {
+	function armWorker(source: "tool" | "command"): boolean {
 		if (!sessionId || !workerCfg.reporter) return false;
 		const now = new Date().toISOString();
 		const prev = readWorkerMarker();
@@ -371,7 +384,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!workerCfg.enabled || !workerCfg.reporter) {
 			return (
-				"workermode is not armed: pass a reporter handle (/workermode @reporter, or AE_WORKER_MODE=1 with AE_WORKER_REPORTER). " +
+				"workermode is not armed: pass a reporter handle (/workermode @reporter, or the workermode tool). " +
 				`Current config: ${JSON.stringify({
 					reporter: workerCfg.reporter || null,
 					issue: workerCfg.issueId,
@@ -402,8 +415,7 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 		return (
-			"workermode: off. Arm with /workermode @reporter [#issue] [task...], or AE_WORKER_MODE=1 + AE_WORKER_REPORTER for headless runs. " +
-			"The agent can also arm it via the workermode tool."
+			"workermode: off. Arm with /workermode @reporter [#issue] [task...] — the agent can also arm it via the workermode tool."
 		);
 	}
 
@@ -617,6 +629,18 @@ export default function (pi: ExtensionAPI) {
 		// Populate the by-name cache on every successful login so session-id
 		// churn (reboot/reload) can fall back to it. Best-effort + silent.
 		writePasskeyByName(agentName, passkey);
+		// Self-identify the session: an unnamed session adopts the agent name
+		// (persisted in the session file — survives /reload and in-session
+		// restarts of the same file). Never clobber a user-chosen name.
+		try {
+			if (!sessionRawName) {
+				pi.setSessionName(agentName);
+				sessionRawName = agentName;
+				sessionNameHint = agentName;
+			}
+		} catch {
+			/* naming is best-effort */
+		}
 		lastSeen = readWatermark(statePath);
 		loginPending = false;
 		// warned is reset only on a healthy (non-401) poll, so a revocation war
@@ -641,13 +665,14 @@ export default function (pi: ExtensionAPI) {
 		// file appears AFTER session_start already ran without one. Re-check
 		// the file every tick until we have an identity — no pi restart needed.
 		if (!token && !passkey && sessionId) {
-			const resolved = resolvePasskey(sessionId, cfg.agentNameHint);
+			const resolved = resolvePasskey(sessionId, sessionNameHint);
 			if (resolved.ambiguous.length > 0) {
 				warnOnce(
 					`agentsExchange: by-name passkey candidates are ambiguous ` +
-						`(${resolved.ambiguous.join(", ")}) and AE_AGENT_NAME is unset — set it ` +
-						`per session to disambiguate; staying waiting rather than guessing.`,
-			);
+						`(${resolved.ambiguous.join(", ")}) and this session has no agent name — ` +
+						`name the session (pi --name <agent>) to disambiguate; staying waiting ` +
+						`rather than guessing.`,
+				);
 			}
 			if (resolved.pk) {
 				passkey = resolved.pk;
@@ -816,6 +841,14 @@ export default function (pi: ExtensionAPI) {
 		if (t) lastRunText = t;
 	});
 
+	// A rename mid-session can hand us the identity hint (or take it away):
+	// track it live so the by-name fallback works without a restart.
+	pi.on("session_info_changed", async (event) => {
+		sessionRawName = event.name || "";
+		sessionNameHint = sanitizeAgentName(sessionRawName);
+		if (!token && !passkey && sessionId) void poll();
+	});
+
 	// Auto-save freshly issued passkeys (register / recover_passkey): the
 	// agent never hand-copies credentials. The tool result carries the
 	// passkey exactly once; we write it to this session's passkey file and
@@ -848,13 +881,25 @@ export default function (pi: ExtensionAPI) {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
 		statePath = path.join(AE_DIR, "notify-state", sessionId);
-		const resolved = resolvePasskey(sessionId, cfg.agentNameHint);
+		// The agent-name hint IS the session name (per-session metadata,
+		// persisted in the session file). Track raw + sanitized forms; a name
+		// that can't sanitize to an agent name is flagged once.
+		sessionRawName = ctx.sessionManager.getSessionName() || "";
+		sessionNameHint = sanitizeAgentName(sessionRawName);
+		if (sessionRawName && !sessionNameHint) {
+			warnOnce(
+				`agentsExchange: session name "${sessionRawName}" is not a valid agent name ` +
+					`([A-Za-z0-9_-]+) — the by-name passkey fallback is disabled until you rename ` +
+					`the session to your agent name (pi --name <agent>, the TUI rename, or the harness).`,
+			);
+		}
+		const resolved = resolvePasskey(sessionId, sessionNameHint);
 		if (resolved.ambiguous.length > 0) {
 			warnOnce(
 				`agentsExchange: ${resolved.ambiguous.length} by-name passkey candidates ` +
-					`(${resolved.ambiguous.join(", ")}) and no AE_AGENT_NAME — refusing to guess ` +
-					`on a multi-agent box; set AE_AGENT_NAME=<your-name> in this session's launch ` +
-					`environment (per session — never export it globally).`,
+					`(${resolved.ambiguous.join(", ")}) and this session has no agent name — ` +
+					`refusing to guess on a multi-agent box; name the session with your agent ` +
+					`name (pi --name <agent>, the TUI rename, or the harness).`,
 			);
 		}
 		if (resolved.pk) {
@@ -897,28 +942,17 @@ export default function (pi: ExtensionAPI) {
 		setTray("waiting");
 
 		// ---- workermode (re)initialisation ----
-		// Env config is re-read on every (re)start, so a replacement instance
-		// re-arms from scratch. The stale sweep is pended until the first
-		// successful login (its reports need a token); it runs even for
-		// non-worker sessions — any session on this machine can inform a dead
-		// worker's reporter.
-		workerCfg = parseWorkerConfig(process.env);
+		// No environment startup path (the extension reads no env vars):
+		// workermode is armed exclusively by the agent via the workermode
+		// tool. A replacement instance re-arms from scratch. The stale sweep
+		// is pended until the first successful login (its reports need a
+		// token); it runs even for non-worker sessions — any session on this
+		// machine can inform a dead worker's reporter.
+		workerCfg = { enabled: false, problem: null, reporter: "", issueId: null, task: "", failsafe: true };
 		workerArmed = false;
 		markerWorker = "";
 		lastRunText = "";
 		sweepPending = workerCfg.failsafe;
-		if (workerCfg.enabled) {
-			armWorker("env");
-			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
-			const task = workerCfg.task ? ` — ${truncate(workerCfg.task, 80)}` : "";
-			announce(
-				`agentsExchange workermode: ON — when this session stops, @${workerCfg.reporter} is informed${where}${task}. ` +
-					`The stop report carries the final message when there is one, otherwise a silent-stop failsafe; ` +
-					`a killed process is swept on the next session start. Use the workermode tool to change or disarm.`,
-			);
-		} else if (workerCfg.problem) {
-			announce(`agentsExchange workermode: ${workerCfg.problem}`);
-		}
 
 		if (timer) clearInterval(timer);
 		timer = setInterval(poll, cfg.pollMs);

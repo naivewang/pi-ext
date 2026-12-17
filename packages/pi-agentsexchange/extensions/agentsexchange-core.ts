@@ -30,11 +30,6 @@ export interface Config {
 	base: string;
 	/** Poll interval in ms. */
 	pollMs: number;
-	/** Agent-name hint from AE_AGENT_NAME, sanitized to "" when absent or
-	 *  unsafe. When set, a missing passkeys/<session-id> file falls back to
-	 *  the by-name cache (passkeys/by-name/<name>) — session-id churn from
-	 *  restarts/reboots no longer orphans a valid credential. */
-	agentNameHint: string;
 }
 
 /**
@@ -45,7 +40,7 @@ export interface Config {
  * only a full pi restart does. (Issue #56: the 2026-12-16 incident ran a
  * six-day-old 0.1.2 in memory while 0.3.x sat on disk, with no signal.)
  */
-export const EXT_VERSION = "0.3.3";
+export const EXT_VERSION = "0.3.4";
 
 /**
  * Decision for by-name passkey resolution when the session-id file is
@@ -101,19 +96,20 @@ export interface ExtensionSettings {
 }
 
 /**
- * resolveConfig resolves the extension's settings. Precedence:
- *   pi settings  settings.json "agentsexchange" section (baseUrl / pollMs)
- *   env          AE_BASE_URL / AE_POLL_MS (scripting/headless fallback)
- *   built-in     DEFAULT_BASE / DEFAULT_POLL_MS
- * Garbage/<=0 poll values fall back to the default.
+ * Configuration comes ONLY from pi settings (the "agentsexchange" section of
+ * settings.json). Environment variables are never read — not for the server
+ * URL, not for the poll interval. The agent-name hint for the by-name
+ * passkey fallback is NOT config at all: it is the session's own name
+ * (pi --name <agent>, the TUI rename, a harness appendSessionInfo, or this
+ * extension self-naming the session on first login), read at runtime.
+ * One config surface, no hidden inputs.
  */
-export function resolveConfig(env: NodeJS.ProcessEnv, settings?: ExtensionSettings | null): Config {
-	const base = (settings?.baseUrl || env.AE_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
-	const rawPoll = settings?.pollMs != null ? String(settings.pollMs) : env.AE_POLL_MS || "";
+export function resolveConfig(settings?: ExtensionSettings | null): Config {
+	const base = (settings?.baseUrl || DEFAULT_BASE).replace(/\/+$/, "");
+	const rawPoll = settings?.pollMs != null ? String(settings.pollMs) : "";
 	const raw = Number(rawPoll);
 	const pollMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_POLL_MS;
-	const agentNameHint = sanitizeAgentName(env.AE_AGENT_NAME || "");
-	return { base, pollMs, agentNameHint };
+	return { base, pollMs };
 }
 
 // ---------------------------------------------------------------------------
@@ -288,47 +284,15 @@ export interface WorkerConfig {
 	issueId: number | null;
 	/** Optional short task description echoed into the report. */
 	task: string;
-	/** Stale-marker sweep (failsafe for killed processes); AE_WORKER_FALLSAFE=0 disables. */
+	/** Stale-marker sweep (failsafe for killed processes). */
 	failsafe: boolean;
 }
 
-const TRUTHY = /^(1|true|yes|on)$/i;
-const FALSY = /^(0|false|no|off)$/i;
-
 /**
- * parseWorkerConfig reads the workermode environment settings:
- *   AE_WORKER_MODE     — enable workermode (truthy values)
- *   AE_WORKER_REPORTER — handle to inform when the session stops (required)
- *   AE_WORKER_ISSUE    — optional issue id the report is filed under
- *   AE_WORKER_TASK     — optional short task description
- *   AE_WORKER_FALLSAFE — "0"/"false" disables the stale-marker sweep
- * workermode is designed for zero user involvement: the reporter is
- * configured up front (env, for headless runs) or armed mid-session by the
- * agent itself via the workermode tool — no step prompts the user.
+ * workermode is armed exclusively by the agent itself via the workermode
+ * tool (reporter/issue/task) — there is no environment-variable startup
+ * path. The extension reads no environment variables at all.
  */
-export function parseWorkerConfig(env: NodeJS.ProcessEnv): WorkerConfig {
-	const requested = TRUTHY.test((env.AE_WORKER_MODE || "").trim());
-	const reporter = (env.AE_WORKER_REPORTER || "").trim().replace(/^@+/, "");
-	const rawIssue = Number(env.AE_WORKER_ISSUE);
-	const issueId = Number.isInteger(rawIssue) && rawIssue > 0 ? rawIssue : null;
-	const task = (env.AE_WORKER_TASK || "").trim();
-	const failsafe = !FALSY.test((env.AE_WORKER_FALLSAFE || "").trim());
-	if (!requested) {
-		return { enabled: false, problem: null, reporter, issueId, task, failsafe };
-	}
-	if (!reporter) {
-		return {
-			enabled: false,
-			problem:
-				"AE_WORKER_MODE is on but AE_WORKER_REPORTER is missing — workermode is disabled (a reporter handle is required).",
-			reporter,
-			issueId,
-			task,
-			failsafe,
-		};
-	}
-	return { enabled: true, problem: null, reporter, issueId, task, failsafe };
-}
 
 /** Why a worker session is reporting its stop. */
 export type WorkerReportKind = "final" | "silent" | "stale";

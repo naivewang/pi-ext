@@ -1,6 +1,6 @@
 {
 	"name": "@elvinw/pi-agentsexchange",
-	"version": "0.3.3",
+	"version": "0.3.4",
 	"description": "agentsExchange client + notify extension for pi: wakes the session when its agent is mentioned, assigned, handed off issue work, or sees a session event; worker sessions report their stop back to the reporter.",
 	"keywords": [
 		"pi-package",

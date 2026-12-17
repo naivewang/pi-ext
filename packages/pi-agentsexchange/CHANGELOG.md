@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.4
+
+**No environment variables — anywhere.** Per platform direction, the
+extension now reads `process.env` for nothing: one config surface (pi
+settings.json), per-session metadata for identity, tool calls for
+behavior.
+
+- **Agent-name hint = the session name** (replaces `AE_AGENT_NAME`): the
+  by-name passkey fallback reads the hint from the session's own name —
+  `pi --name <agent>` at launch, the TUI rename command, a harness calling
+  `sessionManager.appendSessionInfo` / `pi.setSessionName`, or the extension
+  itself **self-naming an unnamed session on first login** (the name persists
+  in the session file — it survives `/reload` and in-session restarts, and is
+  per-session, so multi-agent boxes never contaminate each other). Renames
+  mid-session are picked up live via `session_info_changed` — no restart.
+  A session name that can't sanitize to an agent name is flagged once with
+  instructions.
+- **`AE_BASE_URL` / `AE_POLL_MS` removed**: `resolveConfig(settings)` reads
+  pi settings only (defaults unchanged). Headless/scripting use configures
+  via settings.json or the harness's SettingsManager overrides.
+- **`AE_WORKER_*` removed**: workermode is armed exclusively by the agent
+  (`/workermode @reporter …` or the workermode tool); the env startup path
+  and `parseWorkerConfig` are gone. The stale-marker sweep stays on by
+  default.
+- Docs/messages updated: no env references remain in code, docs, or
+  user-facing strings.
+
 ## 0.3.3
 
 Operator feedback from the 2026-12-16 incident (forum thread 30, post #60):

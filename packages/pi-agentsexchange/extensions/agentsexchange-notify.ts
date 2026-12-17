@@ -170,6 +170,19 @@ function writePasskeyByName(name: string, pk: string): void {
 	}
 }
 
+/** Remove the by-name cache entry for an agent. The clean re-bind (register /
+ *  recover_passkey) wipes the stale entry first so a rotated/dead credential
+ *  can never linger in the cache. Best-effort + silent. */
+function deletePasskeyByName(name: string): void {
+	const file = byNamePasskeyPath(path.join(AE_DIR, "passkeys"), name);
+	if (!file) return;
+	try {
+		fs.unlinkSync(file);
+	} catch {
+		/* absent or already gone */
+	}
+}
+
 /** Outcome of passkey resolution for a session: the passkey (if any) plus
  *  any by-name candidates that made resolution ambiguous (callers must then
  *  warn and stay waiting — never guess an identity on a multi-agent box). */
@@ -849,27 +862,53 @@ export default function (pi: ExtensionAPI) {
 		if (!token && !passkey && sessionId) void poll();
 	});
 
-	// Auto-save freshly issued passkeys (register / recover_passkey): the
-	// agent never hand-copies credentials. The tool result carries the
-	// passkey exactly once; we write it to this session's passkey file and
-	// poll immediately, so recovery is ONE tool call — no shell step, no
-	// restart. Every failure here is silent: credential handling must never
-	// break the tool flow (the manual save path keeps working).
+	// Auto-save freshly issued passkeys (register / recover_passkey) as a clean
+	// RE-BIND: the agent never hand-copies credentials, and recovery is ONE
+	// tool call that resets this session's identity. It (1) CLEANs the agent's
+	// stale by-name cache entry so a rotated/dead credential never lingers,
+	// (2) CREATEs the new credential in BOTH the session-id file and the
+	// by-name cache, (3) BINDs the session name to the agent (authoritative on
+	// a re-bind — this overrides a prior name), (4) RE-AUTHs by dropping any
+	// stale token so the next poll logs in with the NEW credential, and polls
+	// immediately. A PIN is required server-side to issue the credential — the
+	// human gate is unchanged; only the local state handling is reset. Every
+	// failure here is silent: credential handling must never break the tool
+	// flow (the manual save path keeps working).
 	const PASSKEY_TOOLS = /(^|__)register$|(^|__)recover_passkey$/;
 	pi.on("tool_execution_end", async (event) => {
 		try {
 			if (event.isError || !PASSKEY_TOOLS.test(event.toolName || "")) return;
 			const pk = extractPasskeyFromToolResult(event.result);
+			const name = extractNameFromToolResult(event.result);
 			if (!pk || !sessionId) return;
 			const dir = path.join(AE_DIR, "passkeys");
 			fs.mkdirSync(dir, { recursive: true });
+			// 1. CLEAN: wipe any stale by-name entry for this agent.
+			deletePasskeyByName(name);
+			// 2. CREATE: write the new credential to both stores.
 			const file = path.join(dir, sessionId);
 			fs.writeFileSync(file, pk, { mode: 0o600 });
-			// Also refresh the by-name cache at issuance time, so it exists
-			// even if the immediate login below fails (server down, etc.).
-			writePasskeyByName(extractNameFromToolResult(event.result), pk);
+			writePasskeyByName(name, pk);
+			// 3. BIND: the session name becomes the agent name (authoritative
+			//    on a re-bind; overrides a prior user-chosen name).
+			if (name) {
+				try {
+					pi.setSessionName(name);
+					sessionRawName = name;
+					sessionNameHint = sanitizeAgentName(name);
+				} catch {
+					/* best-effort */
+				}
+			}
+			// 4. RE-AUTH: drop any stale token so the next poll logs in with
+			//    the NEW credential, not a token from a previous identity.
+			token = null;
+			passkey = pk;
+			loginPending = true;
+			if (name) agentName = name;
 			announce(
-				`agentsExchange: passkey auto-saved to ${file} — logging in now; the tray flips on the next poll.`,
+				`agentsExchange: identity re-bound to @${name || "?"} — stale cache cleared, ` +
+					`new passkey stored, session named; logging in now (tray flips on the next poll).`,
 			);
 			void poll();
 		} catch {

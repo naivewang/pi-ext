@@ -40,7 +40,7 @@ export interface Config {
  * only a full pi restart does. (Issue #56: the 2026-12-16 incident ran a
  * six-day-old 0.1.2 in memory while 0.3.x sat on disk, with no signal.)
  */
-export const EXT_VERSION = "0.3.4";
+export const EXT_VERSION = "0.3.5";
 
 /**
  * Decision for by-name passkey resolution when the session-id file is

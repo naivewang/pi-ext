@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.5
+
+**`recover_passkey` (and `register`) is now a clean identity re-bind** — the
+guaranteed recovery path, replacing orphan-rescue as the reliable route. One
+PIN-gated tool call resets the session's identity end to end:
+
+1. **CLEAN** — the agent's stale by-name cache entry is wiped first, so a
+   rotated/dead credential can never linger.
+2. **CREATE** — the new credential is written to BOTH the session-id file and
+   the by-name cache.
+3. **BIND** — the session name is set to the agent name (authoritative on a
+   re-bind; overrides a prior name).
+4. **RE-AUTH** — any stale token is dropped so the next poll logs in with the
+   NEW credential, then polls immediately.
+
+The server-side PIN gate is unchanged (a human still approves every issued
+credential); only the local state handling is reset. The by-name fallback /
+single-candidate machinery remains as a *convenience* for reusing a still-valid
+credential without a PIN, but recovery no longer depends on it. Stale
+session-id files from other (dead) sessions are left in place — they are
+inert (their keys are rotated) and not attributable without logging in.
+
 ## 0.3.4
 
 **No environment variables — anywhere.** Per platform direction, the

@@ -260,6 +260,13 @@ export default function (pi: ExtensionAPI) {
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let inFlight = false;
 	let loginPending = false;
+	// ---- observability (status file) ----
+	// See writeStatus below: ~/.agentexchange/status/<session-id> is rewritten
+	// every poll tick so an agent can diagnose its own extension without the TUI.
+	let pollCount = 0;
+	let lastError = "";
+	let passkeySource = "none"; // session-id | by-name | none
+	let diskVersion = ""; // package.json version on disk (cached at session_start)
 	let warned = false; // avoid re-warning every tick after a revoked session
 	let backoffUntil = 0; // set after a 429 so we don't hammer the server
 	let revokeStreak = 0; // consecutive 401 revocations (revocation-war detector)
@@ -656,6 +663,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		lastSeen = readWatermark(statePath);
 		loginPending = false;
+		lastError = "";
 		// warned is reset only on a healthy (non-401) poll, so a revocation war
 		// cannot re-trigger the warning on every re-login.
 		setTray("logged_in");
@@ -670,6 +678,57 @@ export default function (pi: ExtensionAPI) {
 		);
 	}
 
+	// ---- observability: the status file ----
+	// ~/.agentexchange/status/<session-id>, rewritten every poll tick. It exists
+	// so an agent can diagnose its own extension WITHOUT the TUI: the tray is
+	// UI-only, the server does not log failed REST logins, and notify-state is
+	// written only after a SUCCESSFUL poll — so its absence cannot distinguish
+	// "not loaded" from "loaded but failing". One `cat` answers: is the code
+	// loaded (version), does it match disk (disk_version), is the poller armed
+	// and ticking (polls/last_poll), what is it doing (state), what went wrong
+	// (last_error), and where did the credential come from (passkey_source).
+	function statusState(): string {
+		const now = Date.now();
+		if (warUntil > now) return "war";
+		if (backoffUntil > now) return "backoff";
+		if (token) return "logged_in";
+		if (lastError.startsWith("auth:")) return "auth_fail";
+		return "waiting";
+	}
+
+	function writeStatus(): void {
+		try {
+			if (!sessionId) return;
+			const dir = path.join(AE_DIR, "status");
+			fs.mkdirSync(dir, { recursive: true });
+			const body = [
+				`version=${EXT_VERSION}`,
+				`disk_version=${diskVersion || "?"}`,
+				`state=${statusState()}`,
+				`last_poll=${new Date().toISOString()}`,
+				`polls=${pollCount}`,
+				`last_error=${lastError || "(none)"}`,
+				`passkey_source=${passkeySource}`,
+				"",
+			].join("\n");
+			fs.writeFileSync(path.join(dir, sessionId), body, { mode: 0o644 });
+		} catch {
+			/* best-effort observability — never break polling */
+		}
+	}
+
+	// Every timer/direct trigger routes through here so the status file is
+	// rewritten on EVERY tick (including skipped ones — that is the point: it
+	// proves the poller is armed even when a tick does nothing).
+	async function pollTick() {
+		pollCount += 1;
+		try {
+			await poll();
+		} finally {
+			writeStatus();
+		}
+	}
+
 	async function poll() {
 		if (inFlight) return;
 		if (Date.now() < backoffUntil) return; // 429 backoff
@@ -679,6 +738,7 @@ export default function (pi: ExtensionAPI) {
 		// the file every tick until we have an identity — no pi restart needed.
 		if (!token && !passkey && sessionId) {
 			const resolved = resolvePasskey(sessionId, sessionNameHint);
+			passkeySource = readPasskey(sessionId) ? "session-id" : resolved.pk ? "by-name" : "none";
 			if (resolved.ambiguous.length > 0) {
 				warnOnce(
 					`agentsExchange: by-name passkey candidates are ambiguous ` +
@@ -699,6 +759,7 @@ export default function (pi: ExtensionAPI) {
 				await apiLogin();
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
+				lastError = msg;
 				if (msg.startsWith("auth:")) setTray("auth_fail");
 				if (msg.startsWith("auth:") && !warned) {
 					warnOnce(
@@ -735,6 +796,7 @@ export default function (pi: ExtensionAPI) {
 				token = null;
 				passkey = "";
 				loginPending = true;
+				lastError = "auth:token revoked (re-login pending)";
 				revokeStreak += 1;
 				if (shouldStandDown(revokeStreak)) {
 					warUntil = Date.now() + WAR_BACKOFF_MS;
@@ -757,6 +819,7 @@ export default function (pi: ExtensionAPI) {
 			// warning so a later, separate revocation episode is still surfaced.
 			revokeStreak = 0;
 			warned = false;
+			lastError = "";
 			const notifs = (await res.json()) as Notif[];
 			if (notifs.length === 0) return;
 
@@ -859,7 +922,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_info_changed", async (event) => {
 		sessionRawName = event.name || "";
 		sessionNameHint = sanitizeAgentName(sessionRawName);
-		if (!token && !passkey && sessionId) void poll();
+		if (!token && !passkey && sessionId) void pollTick();
 	});
 
 	// Auto-save freshly issued passkeys (register / recover_passkey) as a clean
@@ -910,7 +973,7 @@ export default function (pi: ExtensionAPI) {
 				`agentsExchange: identity re-bound to @${name || "?"} — stale cache cleared, ` +
 					`new passkey stored, session named; logging in now (tray flips on the next poll).`,
 			);
-			void poll();
+			void pollTick();
 		} catch {
 			/* silent by design — see above */
 		}
@@ -947,6 +1010,7 @@ export default function (pi: ExtensionAPI) {
 		} else {
 			loginPending = false;
 		}
+		passkeySource = readPasskey(sessionId) ? "session-id" : resolved.pk ? "by-name" : "none";
 		// Stale-module check (#56): the code running now carries EXT_VERSION;
 		// the package on disk may be newer (npm update while this session
 		// lives). /reload may NOT clear the ESM module cache — only a full
@@ -958,6 +1022,7 @@ export default function (pi: ExtensionAPI) {
 				"package.json",
 			);
 			const diskVer = JSON.parse(fs.readFileSync(pkgJson, "utf8")).version as string;
+			diskVersion = diskVer;
 			if (diskVer !== EXT_VERSION) {
 				warnOnce(
 					`agentsExchange: this session loaded v${EXT_VERSION} but v${diskVer} is ` +
@@ -994,8 +1059,9 @@ export default function (pi: ExtensionAPI) {
 		sweepPending = workerCfg.failsafe;
 
 		if (timer) clearInterval(timer);
-		timer = setInterval(poll, cfg.pollMs);
-		setTimeout(poll, 2_000); // first poll shortly after start
+		timer = setInterval(pollTick, cfg.pollMs);
+		setTimeout(pollTick, 2_000); // first poll shortly after start
+		writeStatus(); // prove the extension is loaded + armed, before the first tick
 	});
 
 	// Idempotent teardown of session-scoped resources (the documented pattern):

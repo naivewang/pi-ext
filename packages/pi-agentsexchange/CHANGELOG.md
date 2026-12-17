@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.3
+
+Operator feedback from the 2026-12-16 incident (forum thread 30, post #60):
+
+- **Single-candidate by-name fallback + ambiguity guard**: with no
+  `AE_AGENT_NAME` hint, a missing session-id file now uses `by-name/` only
+  when exactly ONE candidate exists (single-agent boxes need zero config);
+  multiple candidates → stay waiting + warn once, never guess. Guessing on a
+  multi-agent box made every agent contend for one identity — the exact
+  failure the war detector exists for. `AE_AGENT_NAME` remains the explicit
+  disambiguator and must be set **per session** in the harness launch env —
+  never exported globally (a global export is the natural misreading and the
+  one that breaks; `/reload` does not change a running process's env —
+  relaunch pi to set it).
+- **Stale-module warning (#56)**: the extension carries a compiled-in
+  `EXT_VERSION` and, at session_start, compares it with the on-disk package
+  version. A mismatch warns once: "loaded vX but vY is installed — /reload
+  may not clear the module cache; restart pi." The incident's root cause was
+  a six-day-old 0.1.2 running in memory while 0.3.x sat on disk, with no
+  signal anywhere (pi's `extensionChangelogVersions` record showed it, but
+  nothing surfaced it). The check cannot rescue sessions already stuck on
+  pre-0.3.3 code — from 0.3.3 onward, stale modules announce themselves.
+- **Docs**: header + CHANGELOG now state the per-session env requirement
+  loudly, and the resolution order (session-id file → hint → single
+  candidate → ambiguity warning).
+
 ## 0.3.2
 
 - **By-name passkey fallback (`AE_AGENT_NAME`)**: session-id churn — pi

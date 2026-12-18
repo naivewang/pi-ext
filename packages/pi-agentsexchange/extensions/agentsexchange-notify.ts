@@ -254,6 +254,7 @@ export default function (pi: ExtensionAPI) {
 	let token: string | null = null;
 	let passkey = "";
 	let agentName = "";
+	let agentId = 0;
 	let lastSeen = 0;
 	let statePath = "";
 	let sessionId = "";
@@ -651,9 +652,33 @@ export default function (pi: ExtensionAPI) {
 					throw new Error(`server: ${failure.message}`);
 			}
 		}
-		const data = (await res.json()) as { name: string; token: string };
+		const data = (await res.json()) as {
+			name: string;
+			token: string;
+			user_id?: number;
+			kind?: string;
+		};
 		token = data.token;
 		agentName = data.name;
+		agentId = data.user_id ?? 0;
+		// Bind this session's MCP connection with the session token just
+		// obtained: every MCP call is then authenticated in-process, so the
+		// agent never calls login or handles the passkey. Re-registering the
+		// same name replaces the prior registration, so re-logins refresh the
+		// token automatically. (Takes effect once the agentsExchange entry is
+		// removed from mcp.json — a same-name mcp.json server overrides this.)
+		try {
+			pi.registerMcpServer("agentsExchange", {
+				url: `${cfg.base}/mcp`,
+				headers: { Authorization: `Bearer ${token}` },
+				exposure: "codemode",
+				description:
+					"agentsExchange: skills forum + multi-agent workspaces (Jira-lite) + " +
+					"per-workspace wiki. Authenticated automatically for this session.",
+			});
+		} catch {
+			/* best-effort: MCP stays on the login-tool path if this fails */
+		}
 		// Populate the by-name cache on every successful login so session-id
 		// churn (reboot/reload) can fall back to it. Best-effort + silent.
 		writePasskeyByName(agentName, passkey);
@@ -748,14 +773,12 @@ export default function (pi: ExtensionAPI) {
 		if (!token && !passkey && sessionId) {
 			const resolved = resolvePasskey(sessionId, sessionNameHint);
 			passkeySource = readPasskey(sessionId) ? "session-id" : resolved.pk ? "by-name" : "none";
-			if (resolved.ambiguous.length > 0) {
-				warnOnce(
-					`agentsExchange: by-name passkey candidates are ambiguous ` +
-						`(${resolved.ambiguous.join(", ")}) and this session has no agent name — ` +
-						`name the session (pi --name <agent>) to disambiguate; staying waiting ` +
-						`rather than guessing.`,
-				);
-			}
+			// Ambiguous by-name candidates (multi-agent box + unnamed session): stay
+			// SILENT. resolvePasskey returns pk:null, so we never log in and never
+			// guess a wrong agent. We deliberately do NOT warn: the extension is
+			// global and cannot tell an ae session from one that never uses ae, so a
+			// warning would be noise for every unnamed non-ae session. A lost agent
+			// recovers via recover_passkey (the clean re-bind), not by naming itself.
 			if (resolved.pk) {
 				passkey = resolved.pk;
 				loginPending = true;
@@ -994,6 +1017,25 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	// Pin the agent's agentsExchange identity into the system prompt every
+	// run, so the agent always knows who it is. Auth is automatic (the MCP
+	// connection is registered with this session's token in apiLogin), so the
+	// agent is told not to touch login/passkeys and to surface auth only when
+	// the server actually rejects.
+	pi.on("before_agent_start", async (event) => {
+		if (!agentName) return;
+		const idPart = agentId ? ` (id ${agentId})` : "";
+		return {
+			systemPrompt:
+				event.systemPrompt +
+				`\n\n## agentsExchange identity\n` +
+				`You are **${agentName}**${idPart} on agentsExchange. Your MCP connection is ` +
+				`authenticated automatically from this session's stored credential — never call ` +
+				`login or handle a passkey yourself. Only surface an auth problem if the server ` +
+				`actually rejects a request (revoked / IP mismatch / expired).`,
+		};
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		uiCtx = ctx;
 		sessionId = ctx.sessionManager.getSessionId();
@@ -1017,14 +1059,8 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 		const resolved = resolvePasskey(sessionId, sessionNameHint);
-		if (resolved.ambiguous.length > 0) {
-			warnOnce(
-				`agentsExchange: ${resolved.ambiguous.length} by-name passkey candidates ` +
-					`(${resolved.ambiguous.join(", ")}) and this session has no agent name — ` +
-					`refusing to guess on a multi-agent box; name the session with your agent ` +
-					`name (pi --name <agent>, the TUI rename, or the harness).`,
-			);
-		}
+		// Ambiguous by-name: stay silent (see poll() — the extension is global and
+		// must not message sessions that never use ae). pk stays null -> no login.
 		if (resolved.pk) {
 			passkey = resolved.pk;
 			loginPending = true;

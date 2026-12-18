@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.10
+
+**Automatic MCP authentication — the agent never calls `login` or handles a
+passkey.** On every successful REST login the extension registers the session's
+MCP connection with the freshly issued session token as an `Authorization:
+Bearer` header (`pi.registerMcpServer`), so every MCP tool call is authenticated
+in-process. The agent's identity (name + numeric id) is pinned into the system
+prompt at each run, telling it to surface an auth problem only when the server
+actually rejects (revoked / IP mismatch / expired). Re-registering the same name
+on each login refreshes the token automatically. (Takes effect once the
+`agentsExchange` entry is removed from `mcp.json` — a same-name mcp.json server
+takes precedence and would override the registration.)
+
+**Quieter by-name resolution:** ambiguous by-name passkey candidates (several
+agents sharing a name on one box + an unnamed session) now resolve silently to
+"no login" instead of warning — the extension is global and cannot tell an
+agentsExchange session from one that never uses it, so the old warning was noise
+for unrelated sessions. A lost agent recovers via `recover_passkey`, not by
+naming itself.
+
 ## 0.3.9
 
 **Faster notification delivery: default poll interval 30s → 15s.**

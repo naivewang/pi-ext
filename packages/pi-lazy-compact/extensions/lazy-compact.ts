@@ -54,10 +54,12 @@ import type { TSchema } from "typebox";
 import {
 	MAX_PULL_CHARS,
 	PULL_TOOL_NAME,
-	alignTailStart,
 	buildArchiveIndex,
 	buildSpillDoc,
 	buildSpillDump,
+	detectDegeneration,
+	entryText,
+	resolveTailStart,
 	serializeFaithful,
 	spanEndId,
 	truncate,
@@ -129,6 +131,17 @@ function fileOpsToArrays(fileOps: {
 		readFiles: [...read].sort(),
 		modifiedFiles: [...modified].sort(),
 	};
+}
+
+/** The user request that started a split turn (preparation.turnPrefixMessages). */
+function turnPrefixRequestText(messages: unknown): string | undefined {
+	for (const m of (messages ?? []) as Array<{ role?: string }>) {
+		if (m && m.role === "user") {
+			const t = entryText(m).trim();
+			if (t) return t;
+		}
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -500,15 +513,21 @@ export default function lazyCompact(pi: ExtensionAPI) {
 			const branch = ctx.sessionManager.getBranch();
 			const sessionId = ctx.sessionManager.getSessionId();
 			const sessionFile = ctx.sessionManager.getSessionFile();
-			// 0.3.3: clean turn boundary — if pi's cut landed mid-turn (at an
-			// assistant entry), advance to the next user message so the kept
-			// tail begins with a user request, not an orphaned assistant reply
-			// referencing just-spilled context. The extra entries are covered
-			// by the archive spans below (region is built from the adjusted cut).
-			const firstKept = alignTailStart(
-				entriesAsLike(branch),
-				preparation.firstKeptEntryId,
-			);
+			// 0.5.0 tail resolution: forward alignment first (the cheap case —
+			// cut mid-turn with the next user message near), then the split-turn
+			// resolution pi itself reports. pi compacts AFTER a turn and BEFORE
+			// the next user message exists, so the forward scan can never see
+			// the anchor (field evidence: 6/13 spills in session 01a1c32a kept
+			// a tail starting mid-thought with zero user messages). Small turn
+			// prefixes move the cut back to the turn start (clean tail); large
+			// ones carry the request into the doc as an anchor. A leading
+			// aborted spiral is skipped — it few-shots every later turn into
+			// the same loop.
+			const tail = resolveTailStart(entriesAsLike(branch), preparation.firstKeptEntryId, {
+				isSplitTurn: preparation.isSplitTurn,
+				splitTurnRequest: turnPrefixRequestText(preparation.turnPrefixMessages),
+			});
+			const firstKept = tail.firstKeptEntryId;
 			const archive = buildArchiveIndex(
 				entriesAsLike(summarizedRegion(branch, firstKept)),
 			);
@@ -548,12 +567,22 @@ export default function lazyCompact(pi: ExtensionAPI) {
 				sessionFile,
 				readFiles,
 				modifiedFiles,
+				splitTurnAnchor: tail.anchor,
 			});
 
+			const tailNote = tail.movedToTurnStart
+				? "; tail moved to the split turn's start"
+				: tail.anchor
+					? "; tail anchored (split turn — request carried in the doc)"
+					: "";
 			notify(
-				`context spill — ${archive.length} spans, ~${preparation.tokensBefore} tokens spilled (no LLM call); session continues; re-read via ${PULL_TOOL_NAME}${dumpPath ? ` or ${dumpPath}` : ""}`,
+				`context spill — ${archive.length} spans, ~${preparation.tokensBefore} tokens spilled (no LLM call); session continues; re-read via ${PULL_TOOL_NAME}${dumpPath ? ` or ${dumpPath}` : ""}${tailNote}${tail.skippedSpiral ? `; skipped aborted spiral ${tail.skippedSpiral}` : ""}`,
 				"info",
 			);
+			// Arm the degeneration canary for the post-spill turns (warns once
+			// per spill; the next spill re-arms fresh).
+			canaryPending = true;
+			canaryNotified = false;
 			return {
 				compaction: {
 					summary,
@@ -562,7 +591,16 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					details: {
 						readFiles,
 						modifiedFiles,
-						lazyCompact: { tier: "spill", dump: dumpPath ?? null },
+						lazyCompact: {
+							tier: "spill",
+							dump: dumpPath ?? null,
+							tail: tail.movedToTurnStart
+								? "turn-start"
+								: tail.anchor
+									? "anchored"
+									: "pi-cut",
+							skippedSpiral: tail.skippedSpiral ?? null,
+						},
 					},
 				},
 			};
@@ -574,6 +612,42 @@ export default function lazyCompact(pi: ExtensionAPI) {
 				"warning",
 			);
 			return { cancel: true };
+		}
+	});
+
+	// ---- Post-spill degeneration canary (0.5.0) ----
+	//
+	// Armed by a successful spill; on every settled run it inspects the
+	// post-compaction turns for the degeneration signatures (aborted
+	// spirals, stalled loops, mega-thinking) and warns ONCE per spill. The
+	// model cannot self-report this — a /qq asked with the full context
+	// still answered "No. Functionally I'm fine" — so the check is
+	// deterministic. Advisory only: it never blocks or edits anything.
+	// (Edge: a /qq side turn with huge thinking could trip a signature —
+	// the warning is per-spill and advisory, so that is tolerable.)
+	let canaryPending = false;
+	let canaryNotified = false;
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!canaryPending || canaryNotified) return;
+		try {
+			const branch = entriesAsLike(ctx.sessionManager.getBranch());
+			let compIdx = -1;
+			for (let i = branch.length - 1; i >= 0; i--) {
+				if (branch[i].type === "compaction") {
+					compIdx = i;
+					break;
+				}
+			}
+			const after = compIdx >= 0 ? branch.slice(compIdx + 1) : branch;
+			const sig = detectDegeneration(after);
+			if (!sig) return;
+			canaryNotified = true;
+			ctx.ui.notify(
+				`lazy-compact canary: a post-compaction turn shows a degeneration signature (${sig.kind}, ${Math.round(sig.thinkingChars / 1000)}k chars of thinking, stop=${sig.stopReason ?? "?"}) — the model may be looping or unable to act. Consider context_postfix(mode: "omit") on that turn, or seeding a fresh session from the latest dump.`,
+				"warning",
+			);
+		} catch {
+			// headless mode / transient: the canary is advisory only
 		}
 	});
 

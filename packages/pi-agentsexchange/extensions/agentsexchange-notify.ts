@@ -81,7 +81,6 @@ import {
 	type TrayState,
 	type WorkerConfig,
 	type WorkerMarker,
-	type WorkerReportKind,
 } from "./agentsexchange-core.ts";
 
 const AE_DIR = path.join(os.homedir(), ".agentexchange");
@@ -316,14 +315,17 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	// -----------------------------------------------------------------------
-	// workermode: inform the reporter when this session stops
+	// workermode: inform the reporter when this worker's turn settles
 	// -----------------------------------------------------------------------
 	//
-	// Arming (env at session_start, or the workermode tool mid-session) writes
-	// a marker file; every session stop for good (quit/new/resume/fork) posts
-	// a stop report — the current run's final assistant message when there is
+	// Arming (the workermode tool/command) writes a marker file. The reporter
+	// is informed when the worker's TURN ends and it is back at the prompt
+	// (agent_settled): the current run's final assistant message when there is
 	// one ("final", the worker's intended ask / review request), otherwise the
-	// "silent" failsafe. A worker killed outright never runs its shutdown
+	// "silent" failsafe. The server dedupes against the reporter's unread
+	// worker_report, so a reporter who hasn't caught up is never pinged twice.
+	// A normal session stop (quit/new/resume/fork) only clears the marker — it
+	// sends no report. A worker killed outright never runs its shutdown
 	// handler, so the marker stays behind and the next session start on this
 	// machine sweeps it (kind "stale"). No step ever prompts the user.
 
@@ -401,7 +403,7 @@ export default function (pi: ExtensionAPI) {
 		if (p.off === true) {
 			disarmWorker();
 			workerCfg = { ...workerCfg, enabled: false, problem: null };
-			return "workermode disarmed for this session (marker removed; no stop report will be sent).";
+			return "workermode disarmed for this session (marker removed; no further reports will be sent).";
 		}
 		const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
 		if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
@@ -427,8 +429,9 @@ export default function (pi: ExtensionAPI) {
 		}
 		const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
 		return (
-			`workermode armed: when this session stops, @${workerCfg.reporter} is informed${where} — ` +
+			`workermode armed: when this session's turn settles, @${workerCfg.reporter} is informed${where} — ` +
 			`with the final message when there is one, otherwise a silent-stop failsafe. ` +
+			`They are only pinged again once they have read the last report. ` +
 			`Failsafe sweep for killed processes: ${workerCfg.failsafe ? "on" : "off"}.`
 		);
 	}
@@ -439,8 +442,8 @@ export default function (pi: ExtensionAPI) {
 			const where = workerCfg.issueId ? ` (issue #${workerCfg.issueId})` : "";
 			const task = workerCfg.task ? ` — task: ${workerCfg.task}` : "";
 			return (
-				`workermode: ARMED for @${workerCfg.reporter}${where}${task}. On session stop the reporter is informed ` +
-				`(final message, or a silent-stop failsafe). /workermode off to disarm.`
+				`workermode: ARMED for @${workerCfg.reporter}${where}${task}. When a turn settles the reporter is informed ` +
+				`(final message, or a silent-stop failsafe; deduped until they read it). /workermode off to disarm.`
 			);
 		}
 		return (
@@ -476,30 +479,8 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Stop report for this session: "final" when the current run produced an
-	 * assistant message (its intended ask / review request), otherwise the
-	 * "silent" failsafe. On success the marker is deleted; on failure it stays
-	 * so a later session's sweep still informs the reporter.
-	 */
-	async function reportWorkerStop(reason: string): Promise<void> {
-		if (!workerArmed) return;
-		const kind: WorkerReportKind = lastRunText ? "final" : "silent";
-		const ok = await postWorkerReport({
-			reporter: workerCfg.reporter,
-			kind,
-			summary: truncate(lastRunText, 2_000),
-			reason,
-			issue_id: workerCfg.issueId ?? 0,
-			task: workerCfg.task,
-			worker: agentName,
-			worker_session: sessionId,
-		});
-		if (ok) disarmWorker();
-	}
-
-	/**
 	 * Failsafe sweep: markers left behind by worker processes that died
-	 * without running their shutdown report (kill -9, crash, power loss).
+	 * without reporting back (kill -9, crash, power loss).
 	 * Runs once per session start after the first successful login (the
 	 * reports need auth). A live pid means the worker is still running —
 	 * never sweep it.
@@ -570,7 +551,7 @@ export default function (pi: ExtensionAPI) {
 			reporter: {
 				type: "string",
 				description:
-					"agentsExchange handle of the reporter to inform when this session stops (leading @ optional). Required to arm.",
+					"agentsExchange handle of the reporter to inform when this session's turn settles (back at the prompt) (leading @ optional). Required to arm.",
 			},
 			issue: {
 				type: "number",
@@ -593,9 +574,9 @@ export default function (pi: ExtensionAPI) {
 		name: "workermode",
 		label: "Workermode",
 		description:
-			"Arm or inspect workermode for this pi session. Workermode is OFF by default: only call this tool when the user has explicitly asked you to arm it (or confirmed your offer to arm it) in this conversation — never arm autonomously, not even for an 'assigned' notification. When armed, the agentsExchange extension informs the reporter when the session stops: the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced; a worker process killed outright is still reported by a failsafe sweep on the next session start.",
+			"Arm or inspect workermode for this pi session. Workermode is OFF by default: only call this tool when the user has explicitly asked you to arm it (or confirmed your offer to arm it) in this conversation — never arm autonomously, not even for an 'assigned' notification. When armed, the agentsExchange extension informs the reporter when the worker's turn settles (back at the prompt): the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced. The reporter is only pinged again once they have read the last report. A worker process killed outright is still reported by a failsafe sweep on the next session start.",
 		promptSnippet:
-			"workermode: arm session stop-reporting to a reporter — off by default; only on explicit user request",
+			"workermode: arm turn-settle reporting to a reporter — off by default; only on explicit user request",
 		promptGuidelines: [
 			"Workermode is off by default and must not be armed autonomously (not even when an 'assigned' notification names a reporter). Call this tool only when the user explicitly asks for it or confirms your offer; then pass that reporter (plus issue id / task if given). Otherwise mention /workermode and let the user decide.",
 		],
@@ -916,32 +897,34 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	// ---- workermode run tracking ----
-	// The stop report carries the CURRENT run's final assistant message (the
+	// The turn report carries the CURRENT run's final assistant message (the
 	// worker's intended ask / review request); a fresh run resets the capture
 	// so an aborted/silent run failsafes as "silent" instead of reporting
 	// stale text from an earlier run.
-	// Assignment-driven turn report: a settled run following an "assigned"
-	// notification informs the reporter automatically (the same
-	// /api/worker/report channel as the workermode stop report). One-shot per
-	// assignment; no prompt, no arming — sessions without assignments never
-	// report.
+	// A settled turn (back at the prompt) is the workermode trigger. A session
+	// reports when it is workermode-armed, or when an "assigned" notification
+	// set a one-shot context (no arming needed). The server dedupes against the
+	// reporter's unread worker_report, so a reporter who hasn't caught up is
+	// never pinged twice.
 	pi.on("agent_settled", async () => {
-		if (!turnReportCtx) return;
-		const ctx = turnReportCtx;
-		turnReportCtx = null;
+		const assigned = turnReportCtx;
+		if (assigned) turnReportCtx = null;
+		if (!assigned && !workerArmed) return;
+		const reporter = assigned?.reporter || workerCfg.reporter;
+		if (!reporter) return;
 		const ok = await postWorkerReport({
-			reporter: ctx.reporter,
+			reporter,
 			kind: lastRunText ? "final" : "silent",
 			summary: truncate(lastRunText, 2_000),
-			reason: "turn settled",
-			issue_id: ctx.issueId,
-			task: ctx.task,
+			reason: assigned ? "turn settled (assignment)" : "turn settled (workermode)",
+			issue_id: assigned ? assigned.issueId : (workerCfg.issueId ?? 0),
+			task: assigned ? assigned.task : workerCfg.task,
 			worker: agentName,
 			worker_session: sessionId,
 		});
 		if (!ok) {
 			announce(
-				`agentsExchange: turn report to @${ctx.reporter} failed (server unreachable or unauthenticated) — not retried.`,
+				`agentsExchange: turn report to @${reporter} failed (server unreachable or unauthenticated) — not retried.`,
 			);
 		}
 	});
@@ -1125,15 +1108,18 @@ export default function (pi: ExtensionAPI) {
 	// on /new, /resume, /fork, /reload and quit a replacement instance re-arms
 	// via session_start; without this the old poller would linger on a stale ctx.
 	//
-	// workermode: a session stop for good (quit/new/resume/fork) also informs
-	// the reporter — "reload" is excluded because the session continues (the
-	// replacement instance re-arms via session_start and refreshes the marker).
+	// workermode: a session stop for good (quit/new/resume/fork) clears the
+	// marker WITHOUT a report — the reporter is informed when the worker's turn
+	// settles (agent_settled above), and closing the session tells them nothing
+	// new. "reload" is excluded: the session continues, so the marker survives.
+	// A worker KILLED outright never runs this handler, so its marker stays
+	// behind and the next session start's sweep reports it (kind "stale").
 	pi.on("session_shutdown", async (event) => {
 		if (timer) clearInterval(timer);
 		timer = null;
 		uiCtx = null;
 		if (workerArmed && event.reason !== "reload") {
-			await reportWorkerStop(event.reason);
+			disarmWorker();
 		}
 	});
 }

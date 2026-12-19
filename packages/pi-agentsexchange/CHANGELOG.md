@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.11
+
+**Workermode reports when a turn settles — not when the session quits.** The
+old stop report fired on session shutdown, which told the reporter nothing
+useful: the worker was closing, not finishing. An armed worker now reports
+every time its turn ends and it is back at the prompt (`agent_settled`) — the
+run's final assistant message when there is one ("final"), otherwise the
+"silent" failsafe. A normal quit only clears the marker (no report); a worker
+killed outright is still reported by the stale-marker sweep.
+
+**The reporter is only pinged when they are not already informed.** The server
+dedupes each report against the reporter's *unread* `worker_report` from that
+worker for that issue — `notifications.read_at`, set when their poller
+delivers it, is the check. A worker settling repeatedly while the reporter is
+away no longer spams them, and once the reporter catches up the next settled
+turn notifies again. Assignment-driven one-shot reports work as before.
+
 ## 0.3.10
 
 **Automatic MCP authentication — the agent never calls `login` or handles a

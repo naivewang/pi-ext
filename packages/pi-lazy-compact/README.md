@@ -186,6 +186,97 @@ replacement builder — no pi imports); tests: part-e (window), part-f
 
 ---
 
+## 0.5.0 — spill memory: what deep spill chains do to weak models
+
+> **Field evidence first (session `01a1c32a`, 13 spills, 35B-A3B local model).**
+> The 0.3.x doc bounded its size by discarding exactly the semantic content
+> that makes compaction useful. After N spills the model's in-context memory
+> was: a frozen one-sentence sentinel + hex span IDs + the newest region's
+> labels. What that produced, verbatim from the session file: a decision
+> deadlock re-derived for **9 consecutive ~40K-char thinking turns** (until a
+> compaction happened to break it), a **106K-char thinking block** that ends
+> with the model telling itself to break its own loop, and a **52K-char
+> aborted spiral** ("Outputting. Going. Now." ×N) left in the kept tail,
+> few-shotting every later turn into the same loop. And the model **cannot
+> self-report** any of it: a `/qq` asked "are you experiencing confusions of
+> current context?" — with the full context in front of it — still answered
+> "No. Functionally I'm fine." 0.5.0 fixes the mechanisms, all
+> deterministic, zero-LLM.
+
+### The memory collapse — fixed by the rolling region history
+
+*Past regions* is no longer a pile of hex span lines. Each of the **5 newest
+regions** keeps a record — tokens, span ids, and a few user-message labels:
+
+```
+## Past regions (already spilled — spans pullable with history_pull, newest last)
+
+- 2 older regions (span IDs in their spill dumps — … )
+- ~313827 tok · 18 spans: a614c58f→3c21d1b6, … · labels: "Local deploy complete…" · "make pr" · "it will be 0.3.10" · +15 more
+- ~316682 tok · 13 spans: … · labels: "…"
+```
+
+Every spill **folds the previous doc's Archive labels into the record** before
+the bound applies — the semantic trail survives arbitrarily deep spill chains
+instead of decaying to hex at each flattening. Older regions fold into one
+counted pointer line (their span IDs live in their spill dumps). Pre-0.5.0
+docs migrate on their next spill. Labels are sanitized single-line
+(`sanitizeLabel`) — multi-line user text no longer corrupts the line-oriented
+format.
+
+### The orphaned tail — fixed by using what pi already reports
+
+pi fires threshold compaction **after** an assistant turn and **before** the
+next user message exists (`_checkCompaction` runs on the last assistant
+message) — so 0.3.3's forward scan could never find the anchor: 6/13 field
+spills kept a tail starting mid-thought with zero user messages. The fix uses
+what pi already hands the hook — `preparation.isSplitTurn` and
+`turnPrefixMessages` (the split turn's user request):
+
+- **small turn prefix** (≤ 24k chars) → move the cut back to the turn's user
+  message: the tail grows by at most one turn, but every kept turn is
+  self-contained — a user request is a clean few-shot anchor;
+- **large prefix** → keep pi's cut and carry the request into the doc as a
+  bounded anchor (*"The kept tail continues an in-progress turn whose opening
+  was spilled with this document — the user request that started it: …"*);
+- **leading aborted spiral** (> 8k chars, `stop=aborted`) → skipped at the
+  head of the tail (never emptying it; small aborted turns and completed
+  turns are kept — signal, not poison).
+
+All of it is `resolveTailStart` in core (`alignTailStart` remains the cheap
+forward case); the spill notification and `details.lazyCompact` record the
+adjustment (`turn-start` / `anchored` / `pi-cut`, skipped spiral).
+
+### The canary — because the model can't self-report
+
+A per-spill watcher on `agent_settled` inspects the post-compaction turns for
+the field signatures (`detectDegeneration` in core):
+
+| signature | rule |
+|---|---|
+| `aborted-spiral` | `stop=aborted` + > 8k chars of thinking |
+| `stalled-loop` | > 25k chars of thinking + no tool call (`stop≠toolUse`) |
+| `mega-thinking` | > 60k chars of thinking, any stop |
+
+On a hit it warns **once per spill** — advisory only, it never blocks or
+edits anything. The suggested remedies are the ones the field session proved
+work: `context_postfix(mode: "omit")` on the spiralled turn, or seeding a
+fresh session from the latest dump.
+
+### qq interplay — decision: no change
+
+`history_pull` stays **blocked** in `/qq`/`/qqro` side turns: its result is
+appended to the conversation as context, and a side turn must not touch
+mutable context at all. `/qqro` can still read the spill dump files with
+`read`. The decision is pinned by a regression test in pi-qq.
+
+Pure logic + tests: `lazy-compact-core.ts` (`resolveTailStart`,
+`detectDegeneration`, rolling records in `buildSpillDoc`/`parseSpillDoc`);
+`test/part-h-spill-memory.test.ts` (history + round-trip, tail resolution,
+spiral skip, canary signatures); part-d updated for the record format.
+
+---
+
 ## Background: why pi's compaction costs two full prefills
 
 Prefix caches are keyed on the exact token prefix. Today's pi compaction:

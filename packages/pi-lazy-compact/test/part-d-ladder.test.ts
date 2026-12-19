@@ -201,10 +201,10 @@ test("buildSpillDoc: flattens a nested 0.3.0 doc (the growth bug)", () => {
 	assert.equal((doc.match(/## Head-ups/g) || []).length, 1);
 	// true (innermost) head-ups survive
 	assert.match(doc, /## Goal\n- oldest work/);
-	// both older regions folded into compact past lines
-	assert.match(doc, /## Past regions \(already spilled — spans still pullable\)/);
-	assert.match(doc, /- ~100001 tokens spilled: e1→e6/);
-	assert.match(doc, /- ~100002 tokens spilled: e2→e7/);
+	// both older regions folded into rolling records (0.5.0: tokens + spans + labels)
+	assert.match(doc, /## Past regions \(already spilled — spans pullable with history_pull, newest last\)/);
+	assert.match(doc, /- ~100001 tok · 1 spans: e1→e6 · labels: "outer region"/);
+	assert.match(doc, /- ~100002 tok · 1 spans: e2→e7 · labels: "outer region"/);
 	// current archive only carries the current region
 	const archSection = doc.slice(doc.lastIndexOf("## Archive"));
 	assert.match(archSection, /\[e90 → e99\] "now" \(10 entries\)/);
@@ -247,8 +247,10 @@ test("parseSpillDoc: nested doc → innermost head-ups + ordered regions + zippe
 	assert.equal(p.isSpill, true);
 	assert.equal(p.headups, "INNER HEADUPS TEXT");
 	assert.equal(p.regions.length, 2);
-	assert.deepEqual(p.regions[0], { spans: ["e1→e6"], tokens: 100001 });
-	assert.deepEqual(p.regions[1], { spans: ["e2→e7"], tokens: 100002 });
+	assert.deepEqual(p.regions[0], { spans: ["e1→e6"], labels: ["outer region"], tokens: 100001 });
+	assert.deepEqual(p.regions[1], { spans: ["e2→e7"], labels: ["outer region"], tokens: 100002 });
+	assert.equal(p.pastRecords.length, 0);
+	assert.equal(p.olderRegions, 0);
 });
 
 test("parseSpillDoc: new-format doc carries past lines; legacy doc is not a spill", () => {
@@ -262,6 +264,14 @@ test("parseSpillDoc: new-format doc carries past lines; legacy doc is not a spil
 	assert.match(p.headups ?? "", /legacy summary text/);
 	assert.equal(p.regions.length, 1);
 	assert.equal(p.regions[0].tokens, 77777);
+	assert.deepEqual(p.regions[0].labels, ["g"]);
+	// the round-trip: the fresh doc's own Past-region record re-parses
+	const doc2 = buildSpillDoc({ previousDoc: fresh, archive: [{ from: "h1", to: "h2", label: "h", entries: 2 }], tokensBefore: 88888 });
+	const pr = parseSpillDoc(doc2);
+	assert.equal(pr.pastRecords.length, 1);
+	assert.equal(pr.pastRecords[0].tokens, 77777);
+	assert.deepEqual(pr.pastRecords[0].spans, ["g1→g9"]);
+	assert.deepEqual(pr.pastRecords[0].labels, ["g"]);
 	const p2 = parseSpillDoc("just some legacy LLM summary");
 	assert.equal(p2.isSpill, false);
 	assert.equal(p2.legacySummary, "just some legacy LLM summary");
@@ -378,8 +388,8 @@ test("alignTailStart: unknown id → identity (never invents a boundary)", () =>
 	assert.equal(alignTailStart(entries, "nope"), "nope");
 });
 
-test("past regions: the 20 newest lines are kept, older ones fold to a pointer", () => {
-	// previous doc with 30 archived regions → 30 past lines before capping
+test("past regions: the 5 newest records keep their labels, older ones fold to a pointer", () => {
+	// previous doc with 30 archived regions → 30 records before capping
 	const sections: string[] = ["# Session summary (lazy-compact — context spill)", "", "## Head-ups", "", "old headups", ""];
 	for (let i = 0; i < 30; i++) {
 		sections.push("## Archive", "", `- ["a${i}" → "b${i}"] "u${i}" (3 entries)`, "", `~${1000 + i} tokens were spilled into this document.`, "");
@@ -391,13 +401,17 @@ test("past regions: the 20 newest lines are kept, older ones fold to a pointer",
 		tokensBefore: 500,
 	});
 	const pastSection = doc.slice(doc.indexOf("## Past regions"), doc.indexOf("## Head-ups"));
-	assert.match(pastSection, /- 10 older regions \(span IDs in their spill dumps/);
-	// newest lines kept (29 is the most recent of the 30)
-	assert.match(pastSection, /"a29"→"b29"/);
-	assert.match(pastSection, /"a10"→"b10"/);
-	// older ones folded away
+	// 30 regions, 5 kept → 25 folded into the pointer
+	assert.match(pastSection, /- 25 older regions \(span IDs in their spill dumps/);
+	// newest records kept, WITH their labels and tokens (the semantic trail)
+	assert.match(pastSection, /~1029 tok · 1 spans: "a29"→"b29" · labels: "u29"/);
+	assert.match(pastSection, /"a25"→"b25"/);
+	assert.match(pastSection, /"u25"/);
+	// older ones folded away — spans and labels
+	assert.doesNotMatch(pastSection, /"a24"→"b24"/);
 	assert.doesNotMatch(pastSection, /"a0"→"b0"/);
-	assert.doesNotMatch(pastSection, /"a5"→"b5"/);
+	assert.doesNotMatch(pastSection, /"u24"/);
+	assert.doesNotMatch(pastSection, /"u5"/);
 });
 
 test("doc framing: the head-ups are marked as a record, not instructions", () => {

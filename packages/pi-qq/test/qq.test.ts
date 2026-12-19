@@ -834,6 +834,16 @@ test("/qq blocks every tool call; /qqro allows read-only and blocks writes", asy
 	assert.match(blocked!.reason!, /no tools/);
 	assert.equal(env.pi.emit("tool_call", { toolName: "bash" }).length, 0, "guardrail gone after completion");
 
+	// history_pull stays blocked for side turns too: its result is appended to
+	// the conversation as context, and a side turn must not touch mutable
+	// context at all — /qqro can read the spill dump files with `read`.
+	env = makeEnv({ answer: "text fallback", toolCall: "history_pull" });
+	p = await toPending(env, "qq", "q");
+	env.ctx.press("m");
+	await p;
+	const pullBlocked = env.pi.toolResults.find((r) => r?.block);
+	assert.ok(pullBlocked, "history_pull blocked for /qq");
+
 	// /qqro: read is allowed (undefined = no interception).
 	env = makeEnv({ answer: "a", toolCall: "read" });
 	p = await toPending(env, "qqro", "q");

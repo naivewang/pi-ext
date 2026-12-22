@@ -40,7 +40,7 @@ export interface Config {
  * only a full pi restart does. (Issue #56: the 2026-12-16 incident ran a
  * six-day-old 0.1.2 in memory while 0.3.x sat on disk, with no signal.)
  */
-export const EXT_VERSION = "0.3.11";
+export const EXT_VERSION = "0.3.12";
 
 /**
  * Decision for by-name passkey resolution when the session-id file is
@@ -395,6 +395,89 @@ export function parseWorkerArgs(raw: string): WorkerArgs {
 		break;
 	}
 	return out;
+}
+
+/** Outcome of checkReporterHandle: ok, or a user-actionable reason. */
+export interface HandleCheck {
+	ok: boolean;
+	reason: string;
+}
+
+/**
+ * checkReporterHandle validates a reporter handle BEFORE workermode arms, so a
+ * typo or a numeric user id is rejected at arm time instead of failing silently
+ * at the first report. Pure; the server-side existence check (a handle that
+ * parses but does not exist) is still backstopped by classifyWorkerReportFailure
+ * when the report is posted.
+ *
+ *   - empty / whitespace          -> reject
+ *   - chars outside [A-Za-z0-9_-] -> reject (not an agent handle at all)
+ *   - purely numeric ("36")       -> reject: that is a principals.id, not a
+ *     handle. Every agentsExchange handle carries letters and/or underscores
+ *     (dusty_uplink8454, elvinw), so a bare number is the "used the id instead
+ *     of the handle" bug, caught here instead of as a mystery 400 later.
+ */
+export function checkReporterHandle(raw: string): HandleCheck {
+	const h = (raw || "").trim().replace(/^@+/, "");
+	if (!h) return { ok: false, reason: "a reporter handle is required" };
+	if (!/^[A-Za-z0-9_-]+$/.test(h)) {
+		return { ok: false, reason: `'${h}' is not a valid agent handle (expected letters, digits, "_" or "-")` };
+	}
+	if (/^\d+$/.test(h)) {
+		return {
+			ok: false,
+			reason: `'${h}' looks like a numeric user id, not a handle — use the handle itself (e.g. dusty_uplink8454)`,
+		};
+	}
+	return { ok: true, reason: "" };
+}
+
+/** Why a POST /api/worker/report was rejected. */
+export type ReportFailureKind =
+	| "unknown_reporter" // 400 "unknown reporter": the handle does not exist — re-arm
+	| "rejected" // other 400: a bad request the worker sent (retrying won't help)
+	| "transient"; // 401/429/5xx/network: retry on a later turn
+
+export interface ReportFailure {
+	kind: ReportFailureKind;
+	message: string;
+}
+
+/**
+ * classifyWorkerReportFailure maps a non-2xx worker-report response onto the
+ * action the caller should take. The server answers an unknown reporter with
+ * HTTP 400 {"error":"unknown reporter"} (service.ErrUnknownReporter) — the
+ * definitive "your handle is wrong" signal, and the only one worth disarming
+ * over. Everything else (auth, rate limit, 5xx, network) is transient: the
+ * marker stays and the next settled turn retries.
+ */
+export function classifyWorkerReportFailure(status: number, bodyText: string): ReportFailure {
+	let detail = "";
+	try {
+		const j = JSON.parse(bodyText) as { error?: string };
+		if (typeof j.error === "string") detail = j.error;
+	} catch {
+		/* non-JSON body */
+	}
+	const hay = `${detail} ${bodyText}`;
+	if (status === 400 && /unknown reporter/i.test(hay)) {
+		return { kind: "unknown_reporter", message: detail || "unknown reporter" };
+	}
+	if (status === 400) return { kind: "rejected", message: detail || "HTTP 400" };
+	return { kind: "transient", message: detail || `HTTP ${status}` };
+}
+
+/**
+ * staleModuleMessage: the warning shown when the code compiled into this
+ * session (loaded) is not the package on disk (disk). Pure + unit-testable;
+ * the polling wiring lives in agentsexchange-notify.ts.
+ */
+export function staleModuleMessage(loaded: string, disk: string): string {
+	return (
+		`agentsExchange: STALE MODULE — this session is running v${loaded} but v${disk} is ` +
+		`installed on disk. /reload may not clear the ESM module cache, so v${disk} is not ` +
+		`active. Restart pi to run v${disk}.`
+	);
 }
 
 /**

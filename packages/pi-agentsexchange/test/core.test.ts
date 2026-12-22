@@ -4,8 +4,10 @@ import * as fs from "node:fs";
 
 import {
 	byNamePasskeyPath,
+	checkReporterHandle,
 	chooseByNamePasskey,
 	classifyLoginFailure,
+	classifyWorkerReportFailure,
 	EXT_VERSION,
 	describe,
 	extractNameFromToolResult,
@@ -17,6 +19,7 @@ import {
 	resolveConfig,
 	sanitizeAgentName,
 	shouldStandDown,
+	staleModuleMessage,
 	trayLabel,
 	truncate,
 	warMessage,
@@ -377,4 +380,56 @@ test("chooseByNamePasskey: no hint -> single candidate used, multiple ambiguous,
 test("EXT_VERSION stays in lockstep with package.json", () => {
 	const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 	assert.equal(EXT_VERSION, pkg.version);
+});
+
+test("checkReporterHandle: accepts real handles (with or without @)", () => {
+	assert.deepEqual(checkReporterHandle("dusty_uplink8454"), { ok: true, reason: "" });
+	assert.deepEqual(checkReporterHandle("@elvinw"), { ok: true, reason: "" });
+	assert.deepEqual(checkReporterHandle("  misty_dune5069  "), { ok: true, reason: "" });
+});
+
+test("checkReporterHandle: rejects empty", () => {
+	assert.equal(checkReporterHandle("").ok, false);
+	assert.equal(checkReporterHandle("   ").ok, false);
+	assert.equal(checkReporterHandle("@").ok, false);
+});
+
+test("checkReporterHandle: rejects invalid characters", () => {
+	const r = checkReporterHandle("bad handle!");
+	assert.equal(r.ok, false);
+	assert.match(r.reason, /not a valid agent handle/);
+	assert.equal(checkReporterHandle("a/b").ok, false);
+	assert.equal(checkReporterHandle("../x").ok, false);
+});
+
+test("checkReporterHandle: rejects a numeric user id (the id-vs-handle bug)", () => {
+	const r = checkReporterHandle("36");
+	assert.equal(r.ok, false);
+	assert.match(r.reason, /numeric user id/);
+});
+
+test("classifyWorkerReportFailure: 400 unknown reporter (JSON + raw bodies)", () => {
+	const f = classifyWorkerReportFailure(400, '{"error":"unknown reporter"}');
+	assert.equal(f.kind, "unknown_reporter");
+	assert.equal(f.message, "unknown reporter");
+	assert.equal(classifyWorkerReportFailure(400, "unknown reporter").kind, "unknown_reporter");
+});
+
+test("classifyWorkerReportFailure: other 400s are a rejected request", () => {
+	assert.equal(classifyWorkerReportFailure(400, '{"error":"reporter required"}').kind, "rejected");
+	assert.equal(classifyWorkerReportFailure(400, "bad json body").kind, "rejected");
+});
+
+test("classifyWorkerReportFailure: 401/429/5xx/network are transient", () => {
+	assert.equal(classifyWorkerReportFailure(401, "unauthorized").kind, "transient");
+	assert.equal(classifyWorkerReportFailure(429, "slow down").kind, "transient");
+	assert.equal(classifyWorkerReportFailure(500, "boom").kind, "transient");
+	assert.equal(classifyWorkerReportFailure(0, "fetch failed").kind, "transient");
+});
+
+test("staleModuleMessage: names both versions + says restart", () => {
+	const m = staleModuleMessage("0.3.11", "0.3.12");
+	assert.match(m, /v0\.3\.11/);
+	assert.match(m, /v0\.3\.12/);
+	assert.match(m, /Restart pi/);
 });

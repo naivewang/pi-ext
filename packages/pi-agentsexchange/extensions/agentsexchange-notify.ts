@@ -57,8 +57,10 @@ import type { TSchema } from "typebox";
 
 import {
 	byNamePasskeyPath,
+	checkReporterHandle,
 	chooseByNamePasskey,
 	classifyLoginFailure,
+	classifyWorkerReportFailure,
 	describe,
 	EXT_VERSION,
 	extractNameFromToolResult,
@@ -70,6 +72,7 @@ import {
 	resolveConfig,
 	sanitizeAgentName,
 	shouldStandDown,
+	staleModuleMessage,
 	trayLabel,
 	truncate,
 	warMessage,
@@ -239,6 +242,14 @@ function writeWatermark(statePath: string, watermark: number): void {
 	}
 }
 
+/** Result of POST /api/worker/report: the full response so the caller can tell
+ *  a definitive "unknown reporter" rejection (400) from a transient failure. */
+interface ReportPostResult {
+	ok: boolean;
+	status: number;
+	body: string;
+}
+
 export default function (pi: ExtensionAPI) {
 	// pi.getSettings() is NOT callable at extension load time — it throws
 	// "Extension runtime not initialized", and settingsFromPi's catch turns that
@@ -274,7 +285,9 @@ export default function (pi: ExtensionAPI) {
 	let pollCount = 0;
 	let lastError = "";
 	let passkeySource = "none"; // session-id | by-name | none
-	let diskVersion = ""; // package.json version on disk (cached at session_start)
+	let diskVersion = ""; // package.json version on disk (re-checked periodically)
+	let staleWarnedFor = ""; // disk version already surfaced by the stale-module check
+	let lastStaleCheck = 0; // throttles the periodic stale-module re-check (~1/min)
 	let warned = false; // avoid re-warning every tick after a revoked session
 	let backoffUntil = 0; // set after a 429 so we don't hammer the server
 	let revokeStreak = 0; // consecutive 401 revocations (revocation-war detector)
@@ -406,7 +419,16 @@ export default function (pi: ExtensionAPI) {
 			return "workermode disarmed for this session (marker removed; no further reports will be sent).";
 		}
 		const reporter = (p.reporter ?? "").trim().replace(/^@+/, "");
-		if (reporter) workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
+		if (reporter) {
+			// Validate BEFORE arming: an empty/malformed handle or a numeric user id is
+			// rejected here, instead of arming and failing silently at the first report
+			// (the server only learns the handle is unknown when a report lands).
+			const chk = checkReporterHandle(reporter);
+			if (!chk.ok) {
+				return `workermode not armed: ${chk.reason}. Arm with a real agentsExchange handle, e.g. /workermode @dusty_uplink8454.`;
+			}
+			workerCfg = { ...workerCfg, enabled: true, problem: null, reporter };
+		}
 		if (typeof p.issue === "number" && Number.isInteger(p.issue) && p.issue > 0) {
 			workerCfg = { ...workerCfg, issueId: p.issue };
 		}
@@ -462,9 +484,11 @@ export default function (pi: ExtensionAPI) {
 		markerWorker = agentName;
 	}
 
-	/** POST /api/worker/report; true on a confirmed 2xx. Bounded, never throws. */
-	async function postWorkerReport(body: Record<string, unknown>): Promise<boolean> {
-		if (!token) return false;
+	/** POST /api/worker/report. Bounded, never throws. Returns the full result
+	 *  (status + body) so the caller can tell a definitive "unknown reporter"
+	 *  rejection from a transient failure (see classifyWorkerReportFailure). */
+	async function postWorkerReport(body: Record<string, unknown>): Promise<ReportPostResult> {
+		if (!token) return { ok: false, status: 0, body: "not logged in" };
 		try {
 			const res = await fetch(`${cfg.base}/api/worker/report`, {
 				method: "POST",
@@ -472,9 +496,16 @@ export default function (pi: ExtensionAPI) {
 				body: JSON.stringify(body),
 				signal: AbortSignal.timeout(5_000),
 			});
-			return res.ok;
-		} catch {
-			return false;
+			const text = await res.text().catch(() => "");
+			return { ok: res.ok, status: res.status, body: text };
+		} catch (err) {
+			const e = err instanceof Error ? err : new Error(String(err));
+			const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+			return {
+				ok: false,
+				status: 0,
+				body: cause ? `${e.message} (${cause.code || cause.message})` : e.message,
+			};
 		}
 	}
 
@@ -523,7 +554,7 @@ export default function (pi: ExtensionAPI) {
 				},
 			});
 			if (!sweepable) continue;
-			const ok = await postWorkerReport({
+			const res = await postWorkerReport({
 				reporter: marker.reporter,
 				kind: "stale",
 				reason: `no shutdown report from session ${marker.sessionId} (pid ${marker.pid} is gone)`,
@@ -532,7 +563,7 @@ export default function (pi: ExtensionAPI) {
 				worker: marker.worker,
 				worker_session: marker.sessionId,
 			});
-			if (ok) {
+			if (res.ok) {
 				try {
 					fs.rmSync(file, { force: true });
 				} catch {
@@ -732,11 +763,50 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// Stale-module check (#56, extended in 0.3.12): the code compiled into THIS
+	// session carries EXT_VERSION; the package on disk may be newer (npm update /
+	// git pull while the session lives). /reload may NOT clear the ESM module
+	// cache — only a full restart does — so a mismatch is surfaced instead of
+	// silently running old code. Checked at session_start AND periodically (see
+	// pollTick) so a mid-session disk update is caught, not just at startup —
+	// the 2026-12-20 misty case ran 0.3.10 in memory for ~24h while 0.3.11 sat
+	// on disk with no signal. `wake` controls whether the notice also triggers a
+	// turn (true at startup — no work to interrupt; false mid-session).
+	function checkStaleModule(wake: boolean): void {
+		try {
+			const pkgJson = path.join(
+				path.dirname(fileURLToPath(import.meta.url)),
+				"..",
+				"package.json",
+			);
+			const diskVer = JSON.parse(fs.readFileSync(pkgJson, "utf8")).version as string;
+			diskVersion = diskVer;
+			if (diskVer !== EXT_VERSION && diskVer !== staleWarnedFor) {
+				staleWarnedFor = diskVer;
+				pi.sendMessage(
+					{
+						customType: "agentsexchange-notify",
+						content: staleModuleMessage(EXT_VERSION, diskVer),
+						display: true,
+					},
+					{ deliverAs: "steer", triggerTurn: wake },
+				);
+			}
+		} catch {
+			/* best-effort observability — never break polling */
+		}
+	}
+
 	// Every timer/direct trigger routes through here so the status file is
 	// rewritten on EVERY tick (including skipped ones — that is the point: it
 	// proves the poller is armed even when a tick does nothing).
 	async function pollTick() {
 		pollCount += 1;
+		// Periodic stale-module re-check, throttled to ~once a minute.
+		if (Date.now() - lastStaleCheck >= 60_000) {
+			lastStaleCheck = Date.now();
+			checkStaleModule(false);
+		}
 		try {
 			await poll();
 		} finally {
@@ -912,7 +982,7 @@ export default function (pi: ExtensionAPI) {
 		if (!assigned && !workerArmed) return;
 		const reporter = assigned?.reporter || workerCfg.reporter;
 		if (!reporter) return;
-		const ok = await postWorkerReport({
+		const res = await postWorkerReport({
 			reporter,
 			kind: lastRunText ? "final" : "silent",
 			summary: truncate(lastRunText, 2_000),
@@ -922,11 +992,32 @@ export default function (pi: ExtensionAPI) {
 			worker: agentName,
 			worker_session: sessionId,
 		});
-		if (!ok) {
+		if (res.ok) return;
+		const failure = classifyWorkerReportFailure(res.status, res.body);
+		if (failure.kind === "unknown_reporter") {
+			// The server looked the handle up and it does not exist — this report will
+			// never land. For a workermode-armed session, disarm so no later turn
+			// repeats the failure, and say so loudly instead of failing silently.
+			if (!assigned && workerArmed) {
+				disarmWorker();
+				workerCfg = {
+					...workerCfg,
+					enabled: false,
+					problem: `reporter @${reporter} not found on the server`,
+				};
+			}
 			announce(
-				`agentsExchange: turn report to @${reporter} failed (server unreachable or unauthenticated) — not retried.`,
+				`agentsExchange: report to @${reporter} was REJECTED — that handle does not exist on ` +
+					`agentsExchange.` +
+					(assigned
+						? ""
+						: " Disarmed; re-arm with the correct handle: /workermode @<handle> [#issue]."),
 			);
+			return;
 		}
+		announce(
+			`agentsExchange: turn report to @${reporter} failed (${failure.message}) — not retried this turn.`,
+		);
 	});
 
 	pi.on("agent_start", async () => {
@@ -1051,28 +1142,11 @@ export default function (pi: ExtensionAPI) {
 			loginPending = false;
 		}
 		passkeySource = readPasskey(sessionId) ? "session-id" : resolved.pk ? "by-name" : "none";
-		// Stale-module check (#56): the code running now carries EXT_VERSION;
-		// the package on disk may be newer (npm update while this session
-		// lives). /reload may NOT clear the ESM module cache — only a full
-		// restart does — so say so loudly instead of silently running old code.
-		try {
-			const pkgJson = path.join(
-				path.dirname(fileURLToPath(import.meta.url)),
-				"..",
-				"package.json",
-			);
-			const diskVer = JSON.parse(fs.readFileSync(pkgJson, "utf8")).version as string;
-			diskVersion = diskVer;
-			if (diskVer !== EXT_VERSION) {
-				warnOnce(
-					`agentsExchange: this session loaded v${EXT_VERSION} but v${diskVer} is ` +
-						`installed on disk — /reload may not clear the module cache; restart pi ` +
-						`to activate the newer version.`,
-				);
-			}
-		} catch {
-			/* best-effort */
-		}
+		// Stale-module check (#56): surface a disk version newer than the code
+		// running in this session (see checkStaleModule). Wake the session — this
+		// runs at startup, so there is no in-flight work to interrupt. The periodic
+		// re-check in pollTick catches a disk update that lands mid-session.
+		checkStaleModule(true);
 		// No passkey file yet? Stay armed anyway: poll() re-checks the file
 		// every tick, so an agent that registers mid-session activates within
 		// one poll interval — no pi restart required.

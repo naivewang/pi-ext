@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.12
+
+**The stale-module check is now periodic — a mid-session disk update is caught,
+not just at startup.** The check added in 0.3.3 only ran at `session_start`, so
+a package updated while a session was already running stayed invisible: the
+2026-12-20 misty incident ran 0.3.10 in memory for ~24h while 0.3.11 sat on
+disk, with no signal. The on-disk version is now re-checked about once a minute;
+a mismatch is surfaced immediately (and only re-surfaces when the disk version
+changes again) instead of waiting for the next restart.
+
+**Workermode rejects a bad reporter handle up front, and fails loudly instead of
+silently.** Arming with an empty, malformed, or purely numeric handle (a
+`principals.id`, not a handle) is rejected at arm time with an actionable
+message. And if a report is still refused — the server answers an unknown handle
+with `400 unknown reporter` — the session disarms and says so, instead of
+re-posting the same failing report every turn behind a generic "server
+unreachable" note.
+
 ## 0.3.11
 
 **Workermode reports when a turn settles — not when the session quits.** The

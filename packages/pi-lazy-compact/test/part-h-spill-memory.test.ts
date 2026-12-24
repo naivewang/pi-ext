@@ -402,6 +402,65 @@ test("canary: stopReason on the message (not the entry) is also read", () => {
 	assert.equal(detectDegeneration(entries)?.kind, "aborted-spiral");
 });
 
+// 0.5.1 — harness-repaired turns are append-only tombstones, not live
+// degeneration: the canary must not re-flag a turn pi-turnbreakfix (or pi's
+// own overflow recovery) already omitted from the model's context.
+
+test("canary: a turn the harness repaired (context_edit target) is not flagged", () => {
+	// pi-turnbreakfix repair shape: truncated thinking omitted from context,
+	// summary delivered as a custom message, turn continued.
+	const entries: EntryLike[] = [
+		msg("u1", "user", "r"),
+		thinkingEntry("s1", 56000, "length"),
+		{ id: "e1", type: "context_edit", targetId: "s1", replacement: null } as EntryLike,
+		msg("u2", "custom", [{ type: "text", text: "your last thinking is too long..." }]),
+		msg("a2", "assistant", [{ type: "text", text: "continued fine" }], { stopReason: "stop" }),
+	];
+	assert.equal(detectDegeneration(entries), null);
+});
+
+test("canary: an unrepaired truncated turn is still flagged (no regression)", () => {
+	const entries: EntryLike[] = [msg("u1", "user", "r"), thinkingEntry("s1", 56000, "length")];
+	const sig = detectDegeneration(entries);
+	assert.equal(sig?.kind, "stalled-loop");
+	assert.equal(sig?.entryId, "s1");
+	assert.equal(sig?.stopReason, "length");
+});
+
+test("canary: content-replacement edits also count as repaired", () => {
+	const entries: EntryLike[] = [
+		thinkingEntry("s1", 30000, "length"),
+		{
+			id: "e1",
+			type: "context_edit",
+			targetId: "s1",
+			replacement: { content: [{ type: "text", text: "x" }] },
+		} as EntryLike,
+	];
+	assert.equal(detectDegeneration(entries), null);
+});
+
+test("canary: repaired mega-thinking is skipped too", () => {
+	const entries: EntryLike[] = [
+		thinkingEntry("s1", 70000, "length"),
+		{ id: "e1", type: "context_edit", targetId: "s1", replacement: null } as EntryLike,
+	];
+	assert.equal(detectDegeneration(entries), null);
+	// Without the repair tombstone, the same turn is caught.
+	assert.equal(detectDegeneration(entries.slice(0, 1))?.kind, "mega-thinking");
+});
+
+test("canary: context edits targeting other entries do not shield a degenerate turn", () => {
+	const entries: EntryLike[] = [
+		msg("u1", "user", "r"),
+		{ id: "e0", type: "context_edit", targetId: "u1", replacement: null } as EntryLike,
+		thinkingEntry("s1", 30000, "stop"),
+	];
+	const sig = detectDegeneration(entries);
+	assert.equal(sig?.kind, "stalled-loop");
+	assert.equal(sig?.entryId, "s1");
+});
+
 // ---------------------------------------------------------------------------
 // Round-trip: parse(build(x)) keeps the rolling record stable
 // ---------------------------------------------------------------------------

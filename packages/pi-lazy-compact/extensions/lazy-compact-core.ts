@@ -390,6 +390,12 @@ export function resolveTailStart(
 // broke it). The model cannot self-report this (a /qq asked with the full
 // context still answered "No. Functionally I'm fine"), so the watcher is
 // deterministic: signatures below, checked on post-compaction turns.
+//
+// 0.5.1: entries the harness itself removed from model context (a later
+// context_edit targets them — pi-turnbreakfix's truncated-thinking repair,
+// or pi's own overflow recovery) are append-only tombstones, not live
+// degeneration: the model already continued from the repair. Skipping them
+// keeps the warning honest — and the canary armed for genuine signatures.
 
 export interface DegenerationSignature {
 	kind: "aborted-spiral" | "stalled-loop" | "mega-thinking";
@@ -407,9 +413,20 @@ export function detectDegeneration(
 		const i = entries.findIndex((e) => e.id === afterEntryId);
 		if (i >= 0) start = i + 1;
 	}
+	// 0.5.1: a context_edit targeting an entry is the harness's tombstone —
+	// "the model no longer sees this" (pi-turnbreakfix repair of a
+	// truncated-thinking turn, pi's overflow recovery, or a content
+	// replacement). The original entry stays in the append-only tree, so
+	// without this skip the canary would re-flag turns that were already
+	// repaired and continued.
+	const omitted = new Set<string>();
+	for (const e of entries) {
+		if (e.type === "context_edit" && typeof e.targetId === "string") omitted.add(e.targetId);
+	}
 	for (let i = start; i < entries.length; i++) {
 		const e = entries[i];
 		if (!isMessageEntry(e)) continue;
+		if (omitted.has(e.id)) continue;
 		const m = e.message as { role?: string };
 		if (m.role !== "assistant") continue;
 		const thinking = thinkingCharsOf(e);

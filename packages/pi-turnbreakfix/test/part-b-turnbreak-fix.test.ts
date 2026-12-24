@@ -1,0 +1,148 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import turnbreakfix from "../extensions/turnbreakfix.ts";
+import { assistantMessage, createFakePi, createTurnCtx, createTurnEndEvent, firstHandler } from "./fake-pi.ts";
+
+const MARKER = "your last thinking is too long and caused turn break, here is the summary of it:";
+
+function setup() {
+	const instance = createFakePi();
+	turnbreakfix(instance.pi);
+	return {
+		turnEnd: firstHandler(instance, "turn_end"),
+		agentStart: firstHandler(instance, "agent_start"),
+	};
+}
+
+function truncatedEvent(thinking = "long rambling reasoning...") {
+	return createTurnEndEvent(assistantMessage([{ type: "thinking", thinking }]));
+}
+
+// ── Happy path ─────────────────────────────────────────────────────────────
+
+test("fixes a turn truncated mid-thinking and continues", async () => {
+	const { turnEnd } = setup();
+	const { ctx, notifications, lastPrompt, completeCalls } = createTurnCtx({ summaryText: "THE SUMMARY" });
+
+	const result = await turnEnd(truncatedEvent(), ctx);
+
+	assert.ok(result, "expected a boundary result");
+	assert.equal(result.continue, true);
+	assert.equal(completeCalls(), 1);
+
+	// The distill call carries the full truncated thinking verbatim.
+	const prompt = lastPrompt();
+	assert.ok(prompt?.includes("<truncated-thinking>"));
+	assert.ok(prompt?.includes("long rambling reasoning..."));
+	assert.match(prompt ?? "", /distill/i);
+
+	// Exactly two drafts: omit the truncated message, deliver the summary.
+	assert.equal(result.entries.length, 2);
+	const [edit, message] = result.entries;
+	assert.deepEqual(edit, { type: "context_edit", targetId: "entry-42", replacement: null });
+	assert.equal(message.type, "custom_message");
+	assert.equal(message.customType, "turnbreakfix-summary");
+	assert.equal(message.display, false);
+	assert.equal(message.content, `${MARKER}\n\nTHE SUMMARY`);
+
+	// User-visible status: distilling, then continuing.
+	assert.equal(notifications.length, 2);
+	assert.match(notifications[0]!.message, /distilling the thinking/);
+	assert.match(notifications[1]!.message, /continuing the turn from the summary/);
+});
+
+test("preserves prior boundary drafts from other extensions", async () => {
+	const { turnEnd } = setup();
+	const { ctx } = createTurnCtx();
+	const prior = { type: "custom", customType: "other-ext", data: { x: 1 } };
+	const event = createTurnEndEvent(assistantMessage([{ type: "thinking", thinking: "t" }]), { entries: [prior] });
+
+	const result = await turnEnd(event, ctx);
+
+	assert.ok(result);
+	assert.equal(result.entries.length, 3);
+	assert.equal(result.entries[0], prior);
+});
+
+// ── Guard table: only "length stop + trailing thinking" triggers ───────────
+
+test("ignores everything except: length stop with a trailing thinking block", async () => {
+	const { turnEnd } = setup();
+	const cases: Array<[string, any]> = [
+		["normal stop, trailing thinking", assistantMessage([{ type: "thinking", thinking: "t" }], "stop")],
+		["length stop truncated in text", assistantMessage([{ type: "thinking", thinking: "t" }, { type: "text", text: "partial" }], "length")],
+		["length stop, tool call last", assistantMessage([{ type: "toolCall", id: "1", name: "bash", arguments: {} }], "length")],
+		["length stop, whitespace-only thinking", assistantMessage([{ type: "thinking", thinking: "   " }], "length")],
+		["length stop, empty content", assistantMessage([], "length")],
+		["aborted with trailing thinking", assistantMessage([{ type: "thinking", thinking: "t" }], "aborted")],
+		["error with trailing thinking", assistantMessage([{ type: "thinking", thinking: "t" }], "error")],
+		["user message", { role: "user", content: [{ type: "text", text: "t" }] }],
+	];
+	for (const [name, message] of cases) {
+		const { ctx, completeCalls } = createTurnCtx();
+		const result = await turnEnd(createTurnEndEvent(message), ctx);
+		assert.equal(result, undefined, name);
+		assert.equal(completeCalls(), 0, `${name}: must not call the distill model`);
+	}
+});
+
+// ── Failure paths: propose nothing, pi's built-in recovery takes over ──────
+
+test("distill failure proposes nothing (built-in recovery takes over)", async () => {
+	const { turnEnd } = setup();
+	const { ctx, notifications } = createTurnCtx({ completeError: new Error("server exploded") });
+
+	const result = await turnEnd(truncatedEvent(), ctx);
+
+	assert.equal(result, undefined);
+	const last = notifications.at(-1);
+	assert.match(last?.message ?? "", /distilling failed/);
+	assert.match(last?.message ?? "", /built-in/);
+	assert.equal(last?.level, "warning");
+});
+
+test("empty distillation proposes nothing", async () => {
+	const { turnEnd } = setup();
+	const { ctx, notifications } = createTurnCtx({ summaryText: "   " });
+
+	const result = await turnEnd(truncatedEvent(), ctx);
+
+	assert.equal(result, undefined);
+	assert.match(notifications.at(-1)?.message ?? "", /empty distillation/);
+});
+
+test("no active model: nothing happens and the fix budget stays untouched", async () => {
+	const { turnEnd } = setup();
+	const { ctx, completeCalls } = createTurnCtx({ noModel: true });
+
+	assert.equal(await turnEnd(truncatedEvent(), ctx), undefined);
+	assert.equal(completeCalls(), 0);
+
+	// A following truncation (with a model available) still gets fixed.
+	const ok = createTurnCtx();
+	assert.ok(await turnEnd(truncatedEvent(), ok.ctx));
+});
+
+// ── Loop guard ─────────────────────────────────────────────────────────────
+
+test("loop guard: at most 3 fixes per run, reset by agent_start", async () => {
+	const { turnEnd, agentStart } = setup();
+
+	for (let i = 1; i <= 3; i++) {
+		const { ctx, completeCalls } = createTurnCtx();
+		const result = await turnEnd(truncatedEvent(), ctx);
+		assert.ok(result, `fix ${i} should apply`);
+		assert.equal(completeCalls(), 1);
+	}
+
+	// 4th truncation within the same run: no more fixes (no infinite loop).
+	const exhausted = createTurnCtx();
+	assert.equal(await turnEnd(truncatedEvent(), exhausted.ctx), undefined);
+	assert.equal(exhausted.completeCalls(), 0);
+
+	// A new run resets the budget.
+	agentStart();
+	const afterReset = createTurnCtx();
+	assert.ok(await turnEnd(truncatedEvent(), afterReset.ctx));
+	assert.equal(afterReset.completeCalls(), 1);
+});

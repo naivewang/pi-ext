@@ -54,6 +54,8 @@ interface StreamBehavior {
 	response?: string;
 	noText?: boolean;
 	fail?: boolean;
+	/** Hang until the request's abort signal fires (simulates a stalled call). */
+	abortHang?: boolean;
 	usage?: unknown;
 }
 
@@ -102,6 +104,25 @@ function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: bool
 			streamSimple: (model: unknown, context: StreamCall["context"], options?: unknown) => {
 				streamCalls.push({ model, context, options });
 				if (behavior.fail) throw new Error("provider exploded");
+				if (behavior.abortHang) {
+					// The real streamSimple dies with the signal pi passes (the
+					// run's abort signal) — simulate: already-aborted throws at
+					// once, otherwise hang until the signal fires, then reject.
+					const sig = (options as { signal?: AbortSignal } | undefined)?.signal;
+					if (sig?.aborted) throw new Error("This operation was aborted");
+					return {
+						async *[Symbol.asyncIterator]() {
+							await new Promise((_, reject) => {
+								const onAbort = () => reject(new Error("This operation was aborted"));
+								if (sig?.aborted) onAbort();
+								else sig?.addEventListener("abort", onAbort, { once: true });
+							});
+						},
+						async result() {
+							throw new Error("This operation was aborted");
+						},
+					};
+				}
 				const text = behavior.noText ? "" : (behavior.response ?? "the standalone summary text, long enough to pass validation.");
 				return {
 					async *[Symbol.asyncIterator]() {
@@ -125,10 +146,10 @@ function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: bool
 	};
 
 	lazyCompact(pi as never);
-	const call = (params: unknown) =>
+	const call = (params: unknown, signal: AbortSignal = new AbortController().signal) =>
 		tools
 			.get(POSTFIX_TOOL_NAME)!
-			.execute("tc-1", params, new AbortController().signal, () => {}, ctx as never) as Promise<{
+			.execute("tc-1", params, signal, () => {}, ctx as never) as Promise<{
 			content: Array<{ text: string }>;
 			details?: Record<string, unknown>;
 		}>;
@@ -219,6 +240,28 @@ test("provider failure: no edits, no log, loud tool error", async () => {
 	const env = makeEnv({ behavior: { fail: true } });
 	const res = await env.call({ turns: 1, guide: GUIDE });
 	assert.ok(res.content[0].text.includes("failed"));
+	assert.equal(env.edits.length, 0, "nothing applied");
+	assert.equal(env.appended.length, 0, "no log entry");
+});
+
+test("abort (esc) cancels the standalone call — clean cancel, no edits, no log", async () => {
+	// The standalone request carries pi's run abort signal (no bespoke timer):
+	// esc kills it like any other pi LLM call, and nothing is applied.
+	const env = makeEnv({ behavior: { abortHang: true } });
+	const ac = new AbortController();
+	const p = env.call({ turns: 1, guide: GUIDE }, ac.signal);
+	await new Promise((r) => setTimeout(r, 10)); // let the call reach the hang
+	ac.abort();
+	const res = await p;
+	assert.ok(res.content[0].text.includes("cancelled (aborted)"), "clean cancel message");
+	assert.equal(env.edits.length, 0, "nothing applied");
+	assert.equal(env.appended.length, 0, "no log entry");
+
+	// An already-aborted signal: cancelled at once, same guarantees.
+	const ac2 = new AbortController();
+	ac2.abort();
+	const res2 = await env.call({ turns: 1, guide: GUIDE }, ac2.signal);
+	assert.ok(res2.content[0].text.includes("cancelled (aborted)"));
 	assert.equal(env.edits.length, 0, "nothing applied");
 	assert.equal(env.appended.length, 0, "no log entry");
 });

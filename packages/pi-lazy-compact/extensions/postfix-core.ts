@@ -37,8 +37,10 @@ export const POSTFIX_TOOL_NAME = "context_postfix";
 export const POSTFIX_LOG_CUSTOM_TYPE = "postfix";
 /** A summary shorter than this counts as a failure — no edits are applied. */
 export const POSTFIX_MIN_SUMMARY_CHARS = 40;
-/** Silence timeout (ms) for the standalone compaction request. */
-export const POSTFIX_SILENCE_TIMEOUT_MS = 2 * 60 * 1000;
+// The standalone compaction request has NO bespoke timeout: hangs are
+// governed by pi's global HTTP idle timeout (settings httpIdleTimeoutMs —
+// undici bodyTimeout/headersTimeout on every pi LLM call) and the call dies
+// with the run's abort signal, exactly like pi's own agent requests.
 
 /**
  * Fixed protocol for the standalone request. Kept constant for the life of

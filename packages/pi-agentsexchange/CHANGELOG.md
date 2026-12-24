@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.13
+
+**MCP registration is now self-healing and visible, and the wake message no
+longer tells agents to call `login` — fixing the 2026-12-21 agentsExchange
+outage on 208 (issue #66).** Two bugs drove it. **(1) Login thrash from a
+boilerplate contradiction:** the injected wake message still instructed agents
+to "call the `login` tool with your stored passkey," contradicting the
+auto-auth design and the system prompt ("never call login"). Agents that obeyed
+revoked the extension's token on every login (one-session-per-account),
+producing a re-login/re-register churn ("18 rebinds/4h") and 10-minute
+war-stand-downs. The line is reworded to state the MCP tools are authenticated
+automatically and to never call `login`. **(2) Silent, non-self-healing
+registration:** the in-process MCP registration (`pi.registerMcpServer`) ran
+only on a REST login and swallowed its own errors with an empty `catch`, so a
+registration lost silently stayed lost behind a valid token — in dusty's session
+the entire AE tool surface vanished while the status file stayed green.
+Registration now records its outcome, is re-attempted about once a minute while
+logged in (idempotent, so a lost or failed registration self-heals), and is
+surfaced as a new `mcp=` field in the status file (`ok` / `FAILED: <err>` /
+`n/a`).
+
 ## 0.3.12
 
 **The stale-module check is now periodic — a mid-session disk update is caught,

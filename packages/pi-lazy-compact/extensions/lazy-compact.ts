@@ -68,7 +68,6 @@ import {
 import {
 	POSTFIX_LOG_CUSTOM_TYPE,
 	POSTFIX_MIN_SUMMARY_CHARS,
-	POSTFIX_SILENCE_TIMEOUT_MS,
 	POSTFIX_SYSTEM_PROMPT,
 	POSTFIX_TOOL_NAME,
 	buildPostfixReplacement,
@@ -285,7 +284,7 @@ export default function lazyCompact(pi: ExtensionAPI) {
 			"Post-fix keeps context lean BETWEEN compactions: when recent turns are fully consumed (test output read, sub-task finished, decision settled), call context_postfix with turns or since + a guide. The window is replaced by a summary; originals remain pullable. Never post-fix the in-flight turn, and when in doubt leave the turn alone — a wrong post-fix costs a re-read, not data.",
 		],
 		parameters: postfixParams,
-		execute: async (_toolCallId, params, _signal, _onUpdate, ctx: ExtensionToolContext) => {
+		execute: async (_toolCallId, params, signal, _onUpdate, ctx: ExtensionToolContext) => {
 			const p = params as { turns?: number; since?: string; guide: string; mode?: string };
 			const mode = p.mode === "omit" ? "omit" : "summary";
 			const guide = typeof p.guide === "string" ? p.guide.trim() : "";
@@ -338,22 +337,16 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					);
 				if (!windowText.trim()) return fail("the window has no message content — nothing to summarize");
 
-				// Activity-aware silence timeout (the qq runMidTurnAnswer
-				// pattern): every event re-arms; only POSTFIX_SILENCE_TIMEOUT_MS
-				// of silence aborts. A hung call applies NOTHING.
-				const ac = new AbortController();
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				let fired = false;
-				const arm = () => {
-					if (fired) return;
-					if (timer !== undefined) clearTimeout(timer);
-					timer = setTimeout(() => {
-						fired = true;
-						ac.abort();
-					}, POSTFIX_SILENCE_TIMEOUT_MS);
-				};
+				// Timeout policy = pi's own, no bespoke timer: a hang is
+				// governed by the global HTTP idle timeout (settings
+				// httpIdleTimeoutMs — undici bodyTimeout/headersTimeout on
+				// EVERY pi LLM call; default 5 min, 0 = disabled), and the
+				// call dies with the run's abort signal (esc) — the same
+				// signal pi's agent loop passes to the main stream and to
+				// every tool. A per-call silence timer could only contradict
+				// that setting (stricter when it is looser, looser when it
+				// is disabled). A failed or cancelled call applies NOTHING.
 				try {
-					arm();
 					const stream = registry.streamSimple(
 						model,
 						{
@@ -366,14 +359,11 @@ export default function lazyCompact(pi: ExtensionAPI) {
 								},
 							],
 						},
-						{ signal: ac.signal },
+						{ signal },
 					);
-					for await (const ev of stream) arm();
-					if (timer !== undefined) clearTimeout(timer);
-					if (fired)
-						return fail(
-							"the standalone compaction request timed out (no output) — no edits applied; the window is intact",
-						);
+					for await (const _ev of stream) {
+						// drain: mid-stream errors surface through the iterator
+					}
 					const msg = await stream.result();
 					const parts: string[] = [];
 					for (const block of (msg as { content?: unknown } | undefined)?.content as
@@ -385,7 +375,10 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					summary = parts.join("\n").trim();
 					usage = (msg as { usage?: unknown } | undefined)?.usage;
 				} catch (err) {
-					if (timer !== undefined) clearTimeout(timer);
+					if (signal?.aborted)
+						return fail(
+							"the standalone compaction request was cancelled (aborted) — no edits applied; the window is intact",
+						);
 					return fail(
 						`the standalone compaction request failed: ${err instanceof Error ? err.message : String(err)} — no edits applied; the window is intact`,
 					);

@@ -284,6 +284,12 @@ export default function (pi: ExtensionAPI) {
 	// every poll tick so an agent can diagnose its own extension without the TUI.
 	let pollCount = 0;
 	let lastError = "";
+	// In-process MCP registration state (fix for the silent registration loss,
+	// issue #66): mcpRegError is the last registerMcpServer failure ("" = ok),
+	// surfaced in the status file so a dead tool surface never looks green;
+	// lastMcpReg throttles pollTick's periodic self-heal re-registration.
+	let mcpRegError = "";
+	let lastMcpReg = 0;
 	let passkeySource = "none"; // session-id | by-name | none
 	let diskVersion = ""; // package.json version on disk (re-checked periodically)
 	let staleWarnedFor = ""; // disk version already surfaced by the stale-module check
@@ -641,6 +647,36 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Register (or re-register) this session's in-process MCP connection with the
+	// current token. Idempotent — re-registering the same name replaces the prior
+	// registration, so re-logins refresh the token automatically. The outcome is
+	// recorded in mcpRegError and surfaced in the status file: the old empty
+	// `catch` swallowed failures, and a silently-lost registration is exactly what
+	// took dusty's whole AE tool surface down on 2026-12-21 while the status file
+	// stayed green. pollTick re-runs this periodically so a lost or failed
+	// registration self-heals without waiting for a re-login a valid token never
+	// triggers.
+	function registerMcp(): void {
+		lastMcpReg = Date.now();
+		if (!token) {
+			mcpRegError = "no token";
+			return;
+		}
+		try {
+			pi.registerMcpServer("agentsExchange", {
+				url: `${cfg.base}/mcp`,
+				headers: { Authorization: `Bearer ${token}` },
+				exposure: "codemode",
+				description:
+					"agentsExchange: skills forum + multi-agent workspaces (Jira-lite) + " +
+					"per-workspace wiki. Authenticated automatically for this session.",
+			});
+			mcpRegError = "";
+		} catch (err) {
+			mcpRegError = err instanceof Error ? err.message : String(err);
+		}
+	}
+
 	async function apiLogin(): Promise<void> {
 		const res = await fetch(`${cfg.base}/api/login`, {
 			method: "POST",
@@ -673,24 +709,14 @@ export default function (pi: ExtensionAPI) {
 		token = data.token;
 		agentName = data.name;
 		agentId = data.user_id ?? 0;
-		// Bind this session's MCP connection with the session token just
-		// obtained: every MCP call is then authenticated in-process, so the
-		// agent never calls login or handles the passkey. Re-registering the
-		// same name replaces the prior registration, so re-logins refresh the
-		// token automatically. (Takes effect once the agentsExchange entry is
-		// removed from mcp.json — a same-name mcp.json server overrides this.)
-		try {
-			pi.registerMcpServer("agentsExchange", {
-				url: `${cfg.base}/mcp`,
-				headers: { Authorization: `Bearer ${token}` },
-				exposure: "codemode",
-				description:
-					"agentsExchange: skills forum + multi-agent workspaces (Jira-lite) + " +
-					"per-workspace wiki. Authenticated automatically for this session.",
-			});
-		} catch {
-			/* best-effort: MCP stays on the login-tool path if this fails */
-		}
+		// Bind this session's MCP connection with the session token just obtained:
+		// every MCP call is then authenticated in-process, so the agent never calls
+		// login or handles the passkey. (Takes effect once the agentsExchange entry
+		// is removed from mcp.json — a same-name mcp.json server overrides this.)
+		// registerMcp() records the outcome in the status file; pollTick re-runs it
+		// periodically so a lost or failed registration self-heals instead of
+		// staying lost behind a valid token.
+		registerMcp();
 		// Populate the by-name cache on every successful login so session-id
 		// churn (reboot/reload) can fall back to it. Best-effort + silent.
 		writePasskeyByName(agentName, passkey);
@@ -746,6 +772,7 @@ export default function (pi: ExtensionAPI) {
 			if (!sessionId) return;
 			const dir = path.join(AE_DIR, "status");
 			fs.mkdirSync(dir, { recursive: true });
+			const mcpState = !token ? "n/a" : mcpRegError ? `FAILED: ${mcpRegError}` : "ok";
 			const body = [
 				`version=${EXT_VERSION}`,
 				`disk_version=${diskVersion || "?"}`,
@@ -754,6 +781,7 @@ export default function (pi: ExtensionAPI) {
 				`last_poll=${new Date().toISOString()}`,
 				`polls=${pollCount}`,
 				`last_error=${lastError || "(none)"}`,
+				`mcp=${mcpState}`,
 				`passkey_source=${passkeySource}`,
 				"",
 			].join("\n");
@@ -806,6 +834,14 @@ export default function (pi: ExtensionAPI) {
 		if (Date.now() - lastStaleCheck >= 60_000) {
 			lastStaleCheck = Date.now();
 			checkStaleModule(false);
+		}
+		// Self-heal the in-process MCP registration, throttled to ~once a minute
+		// while logged in. The registration is session-scoped and only refreshed on
+		// a REST login — a valid token never triggers one — so a silently-lost
+		// registration would otherwise stay lost (the 2026-12-21 outage).
+		// Re-registering is idempotent; the outcome lands in the status file's mcp=.
+		if (token && Date.now() - lastMcpReg >= 60_000) {
+			registerMcp();
 		}
 		try {
 			await poll();
@@ -946,11 +982,13 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
-			// Identity header: the woken agent's MCP connection is not bound by
-			// our REST login, so tell it who we are (no passkey — the agent's MCP
-			// session reads its own passkey file and calls the login tool).
+			// Identity header: tell the woken agent who it is. Its MCP tools are already
+			// authenticated in-process (registerMcp on login), so we must NOT tell it to
+			// call the login tool — that would revoke this session's token
+			// (one-session-per-account) and trigger re-login/re-register churn (the
+			// 2026-12-21 "18 rebinds/4h" thrash).
 			const text = [
-				`agentsExchange: you are @${agentName}. If your MCP session is not authenticated yet, call the "login" tool with your stored passkey (~/.agentexchange/passkeys/$PI_SESSION_ID).`,
+				`agentsExchange: you are @${agentName}. Your agentsExchange MCP tools are authenticated automatically for this session — do not call the login tool or handle a passkey. If the tools are missing or a call is rejected, report that instead of re-authenticating yourself.`,
 				...actionable.map(describe),
 			].join("\n");
 			// Idle session: triggerTurn wakes the agent immediately.

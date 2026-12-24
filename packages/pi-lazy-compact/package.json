@@ -14,8 +14,7 @@
     "extensions",
     "scripts",
     "README.md",
-    "CHANGELOG.md",
-    "LICENSE"
+    "CHANGELOG.md"
   ],
   "publishConfig": {
     "access": "public"

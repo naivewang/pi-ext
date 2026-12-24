@@ -12,8 +12,7 @@
  "type": "module",
  "files": [
   "extensions",
-  "README.md",
-  "LICENSE"
+  "README.md"
  ],
  "publishConfig": {
   "access": "public"

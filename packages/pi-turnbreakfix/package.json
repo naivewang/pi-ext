@@ -1,0 +1,45 @@
+{
+  "name": "pi-turnbreakfix",
+  "version": "0.2.0",
+  "description": "pi extension: repairs turns truncated mid-thinking (distill the thinking, replace it with a summary, continue the turn) and makes server-break retries (ECONNREFUSED / UND_ERR_SOCKET / 503 'Loading model') 10x more patient via a fetch wrapper.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "pi-coding-agent"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "extensions",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/naivewang/pi-ext"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/turnbreakfix.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@types/node": "^26.6.4",
+    "typescript": "^5.9.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "author": "elvinw"
+}

@@ -4,6 +4,10 @@ import turnbreakfix from "../extensions/turnbreakfix.ts";
 import { assistantMessage, createFakePi, createTurnCtx, createTurnEndEvent, firstHandler } from "./fake-pi.ts";
 
 const MARKER = "your last thinking is too long and caused turn break, here is the summary of it:";
+// Pinned contract (0.2.0): the directive appended to the summary so the
+// continuation answers from it instead of re-deriving the analysis.
+const SUMMARY_DIRECTIVE =
+	"Continue directly from this summary — the analysis is already done. Produce the answer or next actions now; do not re-derive or restate it, and keep any further thinking brief.";
 
 function setup() {
 	const instance = createFakePi();
@@ -43,7 +47,7 @@ test("fixes a turn truncated mid-thinking and continues", async () => {
 	assert.equal(message.type, "custom_message");
 	assert.equal(message.customType, "turnbreakfix-summary");
 	assert.equal(message.display, false);
-	assert.equal(message.content, `${MARKER}\n\nTHE SUMMARY`);
+	assert.equal(message.content, `${MARKER}\n\nTHE SUMMARY\n\n${SUMMARY_DIRECTIVE}`);
 
 	// User-visible status: distilling, then continuing.
 	assert.equal(notifications.length, 2);
@@ -70,7 +74,7 @@ test("ignores everything except: length stop with a trailing thinking block", as
 	const { turnEnd } = setup();
 	const cases: Array<[string, any]> = [
 		["normal stop, trailing thinking", assistantMessage([{ type: "thinking", thinking: "t" }], "stop")],
-		["length stop truncated in text", assistantMessage([{ type: "thinking", thinking: "t" }, { type: "text", text: "partial" }], "length")],
+		["length stop, text only (no thinking — out of scope)", assistantMessage([{ type: "text", text: "partial" }], "length")],
 		["length stop, tool call last", assistantMessage([{ type: "toolCall", id: "1", name: "bash", arguments: {} }], "length")],
 		["length stop, whitespace-only thinking", assistantMessage([{ type: "thinking", thinking: "   " }], "length")],
 		["length stop, empty content", assistantMessage([], "length")],
@@ -121,6 +125,50 @@ test("no active model: nothing happens and the fix budget stays untouched", asyn
 	// A following truncation (with a model available) still gets fixed.
 	const ok = createTurnCtx();
 	assert.ok(await turnEnd(truncatedEvent(), ok.ctx));
+});
+
+// ── 0.2.0: mid-answer truncation (thinking intact, answer cut off) ─────────
+
+test("nudges a continuation when the answer truncates after thinking", async () => {
+	const { turnEnd } = setup();
+	const { ctx, completeCalls, notifications } = createTurnCtx();
+
+	const event = createTurnEndEvent(assistantMessage([
+		{ type: "thinking", thinking: "long reasoning..." },
+		{ type: "text", text: "partial answer..." },
+	]));
+	const result = await turnEnd(event, ctx);
+	assert.ok(result);
+	assert.equal(result.continue, true);
+	// No distillation: the thinking is intact, nothing to distill. No context
+	// edit: the partial answer is useful context and must stay.
+	assert.equal(completeCalls(), 0);
+	assert.equal(result.entries.length, 1);
+	const [msg] = result.entries;
+	assert.equal(msg.type, "custom_message");
+	assert.equal(msg.customType, "turnbreakfix-continue");
+	assert.equal(msg.display, false);
+	assert.match(msg.content, /cut off by the output limit/i);
+	assert.ok(notifications.some((n) => n.message.includes("truncated mid-answer")));
+});
+
+test("nudge path shares the fix budget with the distill path", async () => {
+	const { turnEnd, agentStart } = setup();
+	const nudgeEvent = () => createTurnEndEvent(assistantMessage([
+		{ type: "thinking", thinking: "reasoning..." },
+		{ type: "text", text: "partial answer..." },
+	]));
+
+	for (let i = 1; i <= 3; i++) {
+		const { ctx } = createTurnCtx();
+		assert.ok(await turnEnd(nudgeEvent(), ctx), `nudge ${i} must fix`);
+	}
+	// Budget exhausted: no fix.
+	assert.equal(await turnEnd(nudgeEvent(), createTurnCtx().ctx), undefined);
+
+	// New run resets the budget.
+	agentStart();
+	assert.ok(await turnEnd(nudgeEvent(), createTurnCtx().ctx));
 });
 
 // ── Loop guard ─────────────────────────────────────────────────────────────

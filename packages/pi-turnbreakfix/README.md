@@ -5,23 +5,35 @@ Two repair mechanisms for broken turns in [pi](https://github.com/earendil-works
 ## 1. Mid-thinking turn-break fix
 
 When the model's thinking exceeds the output limit, the turn stops mid-thinking
-and the whole response is lost. This extension detects that exact case —
-`turn_end` on an assistant message with `stopReason: "length"` whose **last
-content block is a thinking block** — and:
+and the whole response is lost. This extension handles `turn_end` on an
+assistant message with `stopReason: "length"` in two cases:
+
+**Case 1 — turn stopped inside thinking** (last content block is a thinking
+block):
 
 1. distills **only that last thinking block** with one LLM call (the same
    `modelRegistry.complete()` path compaction uses),
 2. replaces it in the model's context with
    *"your last thinking is too long and caused turn break, here is the summary
-   of it:"* + the distilled summary (append-only `context_edit`: the original
-   truncated message stays in the session file, browsable via `/tree`),
+   of it:"* + the distilled summary + a directive to answer from the summary
+   instead of re-deriving the analysis (append-only `context_edit`: the
+   original truncated message stays in the session file, browsable via
+   `/tree`),
 3. continues the turn once, so the model picks up from the summary instead of
    starting over.
 
-Guards: max 3 fixes per run; on any failure (distill error, Esc, empty
-summary, budget exhausted) nothing is proposed and pi's built-in
-truncated-response recovery or normal settlement takes over. Text truncation
-and context-overflow cases are deliberately out of scope.
+**Case 2 — turn stopped mid-answer after thinking** (last content block is
+text, thinking present earlier in the message; added in 0.2.0): the thinking
+is intact and the partial answer is useful context — nothing to distill. The
+extension appends a hidden nudge ("continue exactly from where you left
+off") and continues the turn. No context edit: the partial answer stays in
+context.
+
+Guards: max 3 fixes per run (shared by both cases); on any failure (distill
+error, Esc, empty summary, budget exhausted) nothing is proposed and pi's
+built-in truncated-response recovery or normal settlement takes over.
+Truncation with no thinking at all, and context-overflow cases, are
+deliberately out of scope.
 
 ## 2. Patient server-break retries (10x window)
 

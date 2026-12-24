@@ -62,6 +62,18 @@ const CUSTOM_TYPE = "turnbreakfix-summary";
 const MARKER = "your last thinking is too long and caused turn break, here is the summary of it:";
 const MAX_FIXES_PER_RUN = 3;
 
+// 0.2.0: directive appended to the distillation summary. Without it the model
+// tends to re-derive the whole analysis from the summary instead of answering
+// from it — burning the output budget again and truncating the continuation.
+const SUMMARY_DIRECTIVE =
+	"Continue directly from this summary — the analysis is already done. Produce the answer or next actions now; do not re-derive or restate it, and keep any further thinking brief.";
+
+// 0.2.0: nudge for the mid-answer truncation case (thinking intact, answer
+// cut off). Nothing to distill; the partial answer is useful context.
+const CONTINUE_CUSTOM_TYPE = "turnbreakfix-continue";
+const CONTINUE_NUDGE =
+	"Your previous response was cut off by the output limit. Continue exactly from where you left off — do not repeat or restate what you already wrote.";
+
 const SUMMARIZE_PROMPT = `You are repairing a turn that was cut off because its internal thinking exceeded the output limit.
 Below is the truncated thinking, verbatim. Distill it into a faithful, self-contained summary that preserves everything needed to continue the work without re-deriving it: decisions made, facts found, files/paths/code inspected, plans and steps already taken, open questions, and the exact point where it stopped. Be concise but do not drop load-bearing details. Output only the summary itself, no preamble.`;
 
@@ -254,80 +266,113 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		const message = event.message;
 
-		// Narrowed trigger: turn stopped at the output limit and the message
-		// ends inside a thinking block.
+		// Narrowed trigger: turn stopped at the output limit.
 		if (message.role !== "assistant") return;
 		if (message.stopReason !== "length") return;
 		if (!Array.isArray(message.content) || message.content.length === 0) return;
 		const lastBlock = message.content[message.content.length - 1];
-		if (lastBlock.type !== "thinking") return;
-		const thinkingText = lastBlock.thinking;
-		if (typeof thinkingText !== "string" || !thinkingText.trim()) return;
 
-		// Loop guard: a continuation that truncates again would re-enter here.
-		if (fixesThisRun >= MAX_FIXES_PER_RUN) return;
-		if (!ctx.model) return;
+		// ── Case 1: turn stopped INSIDE thinking (last block is thinking).
+		// Distill only that last thinking block, replace it in the model's
+		// context with the summary, and continue from the summary.
+		if (lastBlock.type === "thinking") {
+			const thinkingText = lastBlock.thinking;
+			if (typeof thinkingText !== "string" || !thinkingText.trim()) return;
 
-		fixesThisRun += 1;
-		ctx.ui.notify("pi-turnbreakfix: turn stopped inside thinking (output limit); distilling the thinking...", "info");
+			// Loop guard: a continuation that truncates again would re-enter here.
+			if (fixesThisRun >= MAX_FIXES_PER_RUN) return;
+			if (!ctx.model) return;
 
-		// Distill ONLY the last thinking block, like compaction distills a
-		// conversation: one plain model call with the full thinking as input.
-		let summary = "";
-		try {
-			const response = await ctx.modelRegistry.complete(
-				ctx.model,
-				{
-					messages: [
-						{
-							role: "user",
-							content: [
-								{
-									type: "text",
-									text: `${SUMMARIZE_PROMPT}\n\n<truncated-thinking>\n${thinkingText}\n</truncated-thinking>`,
-								},
-							],
-							timestamp: Date.now(),
-						},
-					],
-				},
-				{ signal: ctx.signal, cacheRetention: "none", sessionId: uuidv7() },
-			);
-			summary = response.content
-				.filter((block): block is { type: "text"; text: string } => block.type === "text")
-				.map((block) => block.text)
-				.join("\n")
-				.trim();
-		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(`pi-turnbreakfix: distilling failed (${detail}); leaving pi's built-in truncated-response recovery to handle it.`, "warning");
-			return;
+			fixesThisRun += 1;
+			ctx.ui.notify("pi-turnbreakfix: turn stopped inside thinking (output limit); distilling the thinking...", "info");
+
+			// Distill ONLY the last thinking block, like compaction distills a
+			// conversation: one plain model call with the full thinking as input.
+			let summary = "";
+			try {
+				const response = await ctx.modelRegistry.complete(
+					ctx.model,
+					{
+						messages: [
+							{
+								role: "user",
+								content: [
+									{
+										type: "text",
+										text: `${SUMMARIZE_PROMPT}\n\n<truncated-thinking>\n${thinkingText}\n</truncated-thinking>`,
+									},
+								],
+								timestamp: Date.now(),
+							},
+						],
+					},
+					{ signal: ctx.signal, cacheRetention: "none", sessionId: uuidv7() },
+				);
+				summary = response.content
+					.filter((block): block is { type: "text"; text: string } => block.type === "text")
+					.map((block) => block.text)
+					.join("\n")
+					.trim();
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`pi-turnbreakfix: distilling failed (${detail}); leaving pi's built-in truncated-response recovery to handle it.`, "warning");
+				return;
+			}
+
+			if (!summary) {
+				ctx.ui.notify("pi-turnbreakfix: empty distillation; leaving pi's built-in truncated-response recovery to handle it.", "warning");
+				return;
+			}
+
+			ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");
+
+			return {
+				entries: [
+					...event.entries,
+					// Omit the truncated message from the model context. It carried
+					// only the (truncated) thinking; the original stays in the
+					// session file.
+					{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
+					// User-role carrier for the replacement content; also makes the
+					// continuation runnable (context no longer ends on assistant).
+					{
+						type: "custom_message",
+						customType: CUSTOM_TYPE,
+						content: `${MARKER}\n\n${summary}\n\n${SUMMARY_DIRECTIVE}`,
+						display: false,
+					},
+				],
+				continue: true,
+			};
 		}
 
-		if (!summary) {
-			ctx.ui.notify("pi-turnbreakfix: empty distillation; leaving pi's built-in truncated-response recovery to handle it.", "warning");
-			return;
+		// ── Case 2 (0.2.0): turn stopped MID-ANSWER after thinking (last block
+		// is text; thinking present earlier in the message). The thinking is
+		// intact and the partial answer is useful context — there is nothing to
+		// distill. Nudge the model to continue exactly where it stopped.
+		// No context edit: the partial text stays in context.
+		if (lastBlock.type === "text" && message.content.some((block) => block.type === "thinking")) {
+			// Same budget as case 1: a continuation that truncates again would
+			// re-enter here.
+			if (fixesThisRun >= MAX_FIXES_PER_RUN) return;
+
+			fixesThisRun += 1;
+			ctx.ui.notify("pi-turnbreakfix: response truncated mid-answer (output limit); continuing from where it stopped.", "info");
+
+			return {
+				entries: [
+					...event.entries,
+					{
+						type: "custom_message",
+						customType: CONTINUE_CUSTOM_TYPE,
+						content: CONTINUE_NUDGE,
+						display: false,
+					},
+				],
+				continue: true,
+			};
 		}
 
-		ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");
-
-		return {
-			entries: [
-				...event.entries,
-				// Omit the truncated message from the model context. It carried
-				// only the (truncated) thinking; the original stays in the
-				// session file.
-				{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
-				// User-role carrier for the replacement content; also makes the
-				// continuation runnable (context no longer ends on assistant).
-				{
-					type: "custom_message",
-					customType: CUSTOM_TYPE,
-					content: `${MARKER}\n\n${summary}`,
-					display: false,
-				},
-			],
-			continue: true,
-		};
+		return;
 	});
 }

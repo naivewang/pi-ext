@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+- **Mid-answer truncation nudge (case 2).** When a turn stops at the output
+  limit with the last content block being text (thinking intact earlier in
+  the message — the model thought at length, then got cut off mid-answer),
+  the extension appends a hidden nudge to continue exactly from where it
+  stopped and continues the turn. No distillation, no context edit: the
+  partial answer is useful context and stays. Shares the 3-fixes-per-run
+  budget with case 1.
+- **Anti-ramble directive on the summary.** The distillation summary now
+  carries an appended directive ("Continue directly from this summary — the
+  analysis is already done…") so the continuation answers from the summary
+  instead of re-deriving the analysis and burning the output budget again
+  (observed in the field: the continuation re-thought ~56K chars and
+  truncated again).
+
 ## 0.1.0
 
 Initial release. Two mechanisms:

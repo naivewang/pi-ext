@@ -1,6 +1,6 @@
 {
   "name": "pi-turnbreakfix",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "pi extension: repairs turns truncated mid-thinking (distill the thinking, replace it with a summary, continue the turn) and makes server-break retries (ECONNREFUSED / UND_ERR_SOCKET / 503 'Loading model') 10x more patient via a fetch wrapper.",
   "keywords": [
     "pi-package",

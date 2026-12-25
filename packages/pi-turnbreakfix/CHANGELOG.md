@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.1
+
+- **Thinking-level step-down on case-1 repairs (make the observed break
+  non-breakable).** Field triage found the recurring break: runaway `xhigh`
+  thinking exhausts the generation budget, the repair distills and continues,
+  but the continuation re-runs away at the same thinking level and re-breaks
+  until the 3-fix budget is spent. Each case-1 repair now also steps the
+  session thinking level down one budget notch via `pi.setThinkingLevel`
+  (`high`/`xhigh`/`max` → `medium` → `low` → `minimal`), so the continuation
+  thinks less and can finish; repeated truncations converge instead of
+  breaking. The distill call is unaffected (runs at thinking `off`). Guarded:
+  only after a successful distill, wrapped in try/catch (a missing or failing
+  `setThinkingLevel` leaves the repair unchanged), and disabled by
+  `PI_TURNBREAKFIX_LOWER_THINKING=0`.
+- README records the extension's design principle: unblock any turn break,
+  never introduce one — every uncertain path proposes nothing and lets pi's
+  built-in recovery settle the turn.
+
 ## 0.2.0
 
 - **Mid-answer truncation nudge (case 2).** When a turn stops at the output

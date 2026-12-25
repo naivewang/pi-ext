@@ -74,6 +74,35 @@ const CONTINUE_CUSTOM_TYPE = "turnbreakfix-continue";
 const CONTINUE_NUDGE =
 	"Your previous response was cut off by the output limit. Continue exactly from where you left off — do not repeat or restate what you already wrote.";
 
+// 0.2.1: make the observed break non-breakable.
+//
+// Field-triaged failure: runaway xhigh thinking exhausts the generation
+// budget; the case-1 repair distills and continues, but the continuation
+// re-runs away at the same thinking level and re-breaks — repeatedly, until
+// the fix budget is spent and the turn ends broken. The root cause is the
+// thinking LEVEL, which the repair cannot see but pi exposes to extensions.
+//
+// Fix: every case-1 repair steps the session thinking level DOWN one budget
+// notch (pi.setThinkingLevel), so each continuation thinks less and can
+// finish. Repeated truncations keep stepping down and converge to "minimal",
+// where the answer always has room — the turn self-heals instead of breaking.
+// pi clamps xhigh/max to "high" for budget purposes, so the ladder treats them
+// as "high" (stepping down from xhigh lands on "medium", a real reduction).
+//
+// Safety: lowering is additive. It only ever runs after a successful distill;
+// it is wrapped in try/catch (missing API or a failed set leaves the repair
+// exactly as before); PI_TURNBREAKFIX_LOWER_THINKING=0 disables it. A lower
+// thinking level cannot itself break a turn.
+type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+const THINKING_LADDER: ThinkingLevel[] = ["minimal", "low", "medium", "high"];
+
+function stepDownThinkingLevel(current: ThinkingLevel): ThinkingLevel | null {
+	const normalized: ThinkingLevel = current === "xhigh" || current === "max" ? "high" : current;
+	const index = THINKING_LADDER.indexOf(normalized);
+	if (index <= 0) return null; // already at the floor (minimal/off/unknown)
+	return THINKING_LADDER[index - 1];
+}
+
 const SUMMARIZE_PROMPT = `You are repairing a turn that was cut off because its internal thinking exceeded the output limit.
 Below is the truncated thinking, verbatim. Distill it into a faithful, self-contained summary that preserves everything needed to continue the work without re-deriving it: decisions made, facts found, files/paths/code inspected, plans and steps already taken, open questions, and the exact point where it stopped. Be concise but do not drop load-bearing details. Output only the summary itself, no preamble.`;
 
@@ -325,6 +354,23 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");
+
+			// Step the thinking level down so the continuation cannot re-run-away
+			// and re-break (see THINKING_LADDER above). Best-effort: any failure
+			// leaves the repair unchanged.
+			if (process.env.PI_TURNBREAKFIX_LOWER_THINKING !== "0") {
+				try {
+					const current = pi.getThinkingLevel();
+					const next = stepDownThinkingLevel(current);
+					if (next) {
+						pi.setThinkingLevel(next);
+						ctx.ui.notify(`pi-turnbreakfix: thinking truncated at "${current}"; lowered to "${next}" so the continuation can finish.`, "info");
+					}
+				} catch {
+					// setThinkingLevel unavailable (older pi) or failed; the
+					// repair proceeds unchanged.
+				}
+			}
 
 			return {
 				entries: [

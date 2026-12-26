@@ -11,18 +11,10 @@ export type Handler = (event?: any, ctx?: any) => any;
 export interface FakePi {
 	pi: ExtensionAPI;
 	handlers: Map<string, Handler[]>;
-	/** Current fake session thinking level. */
-	thinkingLevel: () => string;
-	/** Levels setThinkingLevel was called with, in order. */
-	thinkingLevelSets: () => string[];
 }
 
-export function createFakePi(options: { thinkingLevel?: string } = {}): FakePi {
+export function createFakePi(): FakePi {
 	const handlers = new Map<string, Handler[]>();
-	// Default to the ladder floor so tests that do not care about the
-	// 0.2.1 thinking-lowering never see an extra step-down or notification.
-	let level = options.thinkingLevel ?? "minimal";
-	const sets: string[] = [];
 	const pi = {
 		on(event: string, handler: Handler) {
 			const list = handlers.get(event) ?? [];
@@ -33,20 +25,8 @@ export function createFakePi(options: { thinkingLevel?: string } = {}): FakePi {
 				if (index >= 0) list.splice(index, 1);
 			};
 		},
-		getThinkingLevel() {
-			return level;
-		},
-		setThinkingLevel(next: string) {
-			level = next;
-			sets.push(next);
-		},
 	};
-	return {
-		pi: pi as unknown as ExtensionAPI,
-		handlers,
-		thinkingLevel: () => level,
-		thinkingLevelSets: () => sets,
-	};
+	return { pi: pi as unknown as ExtensionAPI, handlers };
 }
 
 export function firstHandler(instance: FakePi, event: string): Handler {

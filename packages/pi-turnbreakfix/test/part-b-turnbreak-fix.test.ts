@@ -9,15 +9,12 @@ const MARKER = "your last thinking is too long and caused turn break, here is th
 const SUMMARY_DIRECTIVE =
 	"Continue directly from this summary — the analysis is already done. Produce the answer or next actions now; do not re-derive or restate it, and keep any further thinking brief.";
 
-function setup(options?: { thinkingLevel?: string }) {
-	const instance = createFakePi(options);
+function setup() {
+	const instance = createFakePi();
 	turnbreakfix(instance.pi);
 	return {
 		turnEnd: firstHandler(instance, "turn_end"),
 		agentStart: firstHandler(instance, "agent_start"),
-		thinkingLevel: instance.thinkingLevel,
-		thinkingLevelSets: instance.thinkingLevelSets,
-		pi: instance.pi,
 	};
 }
 
@@ -172,91 +169,6 @@ test("nudge path shares the fix budget with the distill path", async () => {
 	// New run resets the budget.
 	agentStart();
 	assert.ok(await turnEnd(nudgeEvent(), createTurnCtx().ctx));
-});
-
-// ── 0.2.1: thinking-lowering (make the observed break non-breakable) ───────
-
-test("steps the thinking level down when repairing a truncation at a high level", async () => {
-	const { turnEnd, thinkingLevel, thinkingLevelSets } = setup({ thinkingLevel: "xhigh" });
-	const { ctx, notifications } = createTurnCtx();
-
-	const result = await turnEnd(truncatedEvent(), ctx);
-
-	assert.ok(result);
-	assert.equal(result.continue, true);
-	// xhigh clamps to high for budget purposes; one step down is medium.
-	assert.deepEqual(thinkingLevelSets(), ["medium"]);
-	assert.equal(thinkingLevel(), "medium");
-	assert.ok(notifications.some((n) => n.message.includes('lowered to "medium"')));
-});
-
-test("each repair steps down one notch and converges to the floor", async () => {
-	const { turnEnd, thinkingLevel } = setup({ thinkingLevel: "xhigh" });
-
-	// fix 1: xhigh -> medium
-	await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-	assert.equal(thinkingLevel(), "medium");
-	// fix 2: medium -> low
-	await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-	assert.equal(thinkingLevel(), "low");
-	// fix 3: low -> minimal
-	await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-	assert.equal(thinkingLevel(), "minimal");
-
-	// Budget now exhausted: the 4th truncation is not repaired and the level
-	// stays at the floor (no further lowering).
-	const exhausted = createTurnCtx();
-	assert.equal(await turnEnd(truncatedEvent(), exhausted.ctx), undefined);
-	assert.equal(thinkingLevel(), "minimal");
-});
-
-test("does not lower the thinking level at the floor (minimal)", async () => {
-	const { turnEnd, thinkingLevelSets } = setup({ thinkingLevel: "minimal" });
-
-	const result = await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-
-	assert.ok(result);
-	assert.equal(thinkingLevelSets().length, 0);
-});
-
-test("PI_TURNBREAKFIX_LOWER_THINKING=0 keeps the repair but skips lowering", async () => {
-	process.env.PI_TURNBREAKFIX_LOWER_THINKING = "0";
-	try {
-		const { turnEnd, thinkingLevelSets } = setup({ thinkingLevel: "xhigh" });
-		const result = await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-		assert.ok(result, "repair must still apply");
-		assert.equal(result.continue, true);
-		assert.equal(thinkingLevelSets().length, 0);
-	} finally {
-		delete process.env.PI_TURNBREAKFIX_LOWER_THINKING;
-	}
-});
-
-test("repair proceeds unchanged when the thinking API is missing (older pi)", async () => {
-	const { turnEnd, pi } = setup({ thinkingLevel: "xhigh" });
-	// Simulate a pi without the thinking-level API: the call throws and must be
-	// swallowed, leaving the repair intact.
-	delete (pi as any).getThinkingLevel;
-	const { ctx, notifications } = createTurnCtx();
-
-	const result = await turnEnd(truncatedEvent(), ctx);
-
-	assert.ok(result, "repair must still apply");
-	assert.equal(result.continue, true);
-	assert.ok(notifications.some((n) => n.message.includes("distilling the thinking")));
-	assert.ok(!notifications.some((n) => n.message.includes("lowered to")));
-});
-
-test("a failing setThinkingLevel does not block the repair", async () => {
-	const { turnEnd, pi } = setup({ thinkingLevel: "xhigh" });
-	(pi as any).setThinkingLevel = () => {
-		throw new Error("pi rejected the level change");
-	};
-
-	const result = await turnEnd(truncatedEvent(), createTurnCtx().ctx);
-
-	assert.ok(result, "repair must still apply");
-	assert.equal(result.continue, true);
 });
 
 // ── Loop guard ─────────────────────────────────────────────────────────────

@@ -2,12 +2,6 @@
 
 Two repair mechanisms for broken turns in [pi](https://github.com/earendil-works/pi):
 
-> **Design principle:** the goal is to unblock any turn break and never
-> introduce a new one. Every repair path proposes nothing on any uncertainty
-> and lets pi's built-in recovery or normal settlement settle the turn —
-> turnbreakfix may only ever turn a broken turn into a working one, never the
-> reverse.
-
 ## 1. Mid-thinking turn-break fix
 
 When the model's thinking exceeds the output limit, the turn stops mid-thinking
@@ -26,16 +20,7 @@ block):
    original truncated message stays in the session file, browsable via
    `/tree`),
 3. continues the turn once, so the model picks up from the summary instead of
-   starting over, and
-4. **steps the session thinking level down one budget notch**
-   (`pi.setThinkingLevel`, added in 0.2.1) so the continuation cannot re-run
-   away at the same level and break again. This was the field-observed break:
-   runaway `xhigh` thinking exhausts the generation budget, the repaired
-   continuation then re-runs away and re-breaks until the fix budget is spent.
-   Repeated truncations keep stepping down (`high`/`xhigh`/`max` → `medium` →
-   `low` → `minimal`) and converge, so the turn self-heals. The distill call
-   itself is unaffected (it runs at thinking `off`). Disable with
-   `PI_TURNBREAKFIX_LOWER_THINKING=0`.
+   starting over.
 
 **Case 2 — turn stopped mid-answer after thinking** (last content block is
 text, thinking present earlier in the message; added in 0.2.0): the thinking
@@ -85,7 +70,6 @@ pi install npm:pi-turnbreakfix
 |---|---|---|
 | `PI_TURNBREAKFIX_WINDOW_MS` | `140000` | Patient-retry window in ms (`0` disables retries) |
 | `PI_TURNBREAKFIX_DISABLE=1` | — | Disable the fetch wrapper (mechanism 2 only) |
-| `PI_TURNBREAKFIX_LOWER_THINKING=0` | — | Skip the thinking-level step-down on case-1 repairs (mechanism 1) |
 
 ## Tests
 

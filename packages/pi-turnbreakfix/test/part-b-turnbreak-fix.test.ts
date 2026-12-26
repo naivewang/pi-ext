@@ -173,24 +173,66 @@ test("nudge path shares the fix budget with the distill path", async () => {
 
 // ── Loop guard ─────────────────────────────────────────────────────────────
 
-test("loop guard: at most 3 fixes per run, reset by agent_start", async () => {
+test("loop guard: 3 continuations then graceful settle; reset by agent_start", async () => {
 	const { turnEnd, agentStart } = setup();
 
 	for (let i = 1; i <= 3; i++) {
 		const { ctx, completeCalls } = createTurnCtx();
 		const result = await turnEnd(truncatedEvent(), ctx);
 		assert.ok(result, `fix ${i} should apply`);
+		assert.equal(result.continue, true, `fix ${i} continues the turn`);
 		assert.equal(completeCalls(), 1);
 	}
 
-	// 4th truncation within the same run: no more fixes (no infinite loop).
+	// 4th truncation within the same run: budget spent → graceful settle. The
+	// turn is settled with a visible summary (continue: false), never left broken.
 	const exhausted = createTurnCtx();
-	assert.equal(await turnEnd(truncatedEvent(), exhausted.ctx), undefined);
-	assert.equal(exhausted.completeCalls(), 0);
+	const settle = await turnEnd(truncatedEvent(), exhausted.ctx);
+	assert.ok(settle, "budget spent must still settle the turn, not give up");
+	assert.equal(settle.continue, false);
+	assert.equal(exhausted.completeCalls(), 1);
 
-	// A new run resets the budget.
+	// A new run resets the budget (continuations available again).
 	agentStart();
 	const afterReset = createTurnCtx();
-	assert.ok(await turnEnd(truncatedEvent(), afterReset.ctx));
+	const result = await turnEnd(truncatedEvent(), afterReset.ctx);
+	assert.ok(result);
+	assert.equal(result.continue, true);
 	assert.equal(afterReset.completeCalls(), 1);
+});
+
+// ── 0.2.1: graceful settle (make the observed break non-breakable) ─────────
+
+test("graceful settle: budget spent delivers a visible summary and settles the turn", async () => {
+	const { turnEnd } = setup();
+	// Spend the budget with 3 continuations.
+	for (let i = 0; i < 3; i++) {
+		const r = await turnEnd(truncatedEvent(), createTurnCtx().ctx);
+		assert.equal(r.continue, true);
+	}
+
+	// 4th truncation: graceful settle instead of giving up.
+	const { ctx, notifications } = createTurnCtx();
+	const result = await turnEnd(truncatedEvent(), ctx);
+	assert.ok(result, "must settle the turn, not leave it broken");
+	assert.equal(result.continue, false);
+	assert.equal(result.entries.length, 2);
+	const [edit, message] = result.entries;
+	assert.deepEqual(edit, { type: "context_edit", targetId: "entry-42", replacement: null });
+	assert.equal(message.type, "custom_message");
+	assert.equal(message.customType, "turnbreakfix-settle");
+	assert.equal(message.display, true, "settle summary is visible to the user");
+	assert.equal(message.content, `${MARKER}\n\nDISTILLED SUMMARY`);
+	assert.ok(notifications.some((n) => n.message.includes("settling the turn")));
+});
+
+test("graceful settle: a failed distillation at budget still proposes nothing", async () => {
+	const { turnEnd } = setup();
+	for (let i = 0; i < 3; i++) {
+		await turnEnd(truncatedEvent(), createTurnCtx().ctx);
+	}
+	// Budget spent AND distill fails: no summary to deliver → propose nothing.
+	const { ctx, notifications } = createTurnCtx({ completeError: new Error("server exploded") });
+	assert.equal(await turnEnd(truncatedEvent(), ctx), undefined);
+	assert.match(notifications.at(-1)?.message ?? "", /distilling failed/);
 });

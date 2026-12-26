@@ -59,6 +59,9 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CUSTOM_TYPE = "turnbreakfix-summary";
+// 0.2.1: visible carrier for the graceful-settle summary, delivered when the
+// fix budget is spent and the turn is settled (instead of continued).
+const SETTLE_CUSTOM_TYPE = "turnbreakfix-settle";
 const MARKER = "your last thinking is too long and caused turn break, here is the summary of it:";
 const MAX_FIXES_PER_RUN = 3;
 
@@ -279,11 +282,14 @@ export default function (pi: ExtensionAPI) {
 			const thinkingText = lastBlock.thinking;
 			if (typeof thinkingText !== "string" || !thinkingText.trim()) return;
 
-			// Loop guard: a continuation that truncates again would re-enter here.
-			if (fixesThisRun >= MAX_FIXES_PER_RUN) return;
 			if (!ctx.model) return;
 
-			fixesThisRun += 1;
+			// Loop guard: a continuation that truncates again would re-enter here.
+			// When the budget is spent we do NOT give up and leave the turn broken:
+			// we settle it with the distilled summary instead (see the graceful-settle
+			// branch below). The budget still caps *continuations*, so no loop.
+			const budgetExhausted = fixesThisRun >= MAX_FIXES_PER_RUN;
+			if (!budgetExhausted) fixesThisRun += 1;
 			ctx.ui.notify("pi-turnbreakfix: turn stopped inside thinking (output limit); distilling the thinking...", "info");
 
 			// Distill ONLY the last thinking block, like compaction distills a
@@ -322,6 +328,34 @@ export default function (pi: ExtensionAPI) {
 			if (!summary) {
 				ctx.ui.notify("pi-turnbreakfix: empty distillation; leaving pi's built-in truncated-response recovery to handle it.", "warning");
 				return;
+			}
+
+			// Graceful settle (0.2.1): the turn has already been continued
+			// MAX_FIXES_PER_RUN times and keeps re-truncating — an open-ended
+			// deliberation at a high thinking level has no natural stopping point.
+			// Proposing nothing here would leave the turn BROKEN. Instead, deliver
+			// the distilled summary as VISIBLE content and settle the turn cleanly:
+			// it ends with the analysis instead of a dead truncation. No continuation
+			// is requested, so there is no loop. (The task may still need a re-prompt;
+			// nothing caps an open-ended deliberation's thinking without changing the
+			// session's thinking level, which is out of scope by design.)
+			if (budgetExhausted) {
+				ctx.ui.notify("pi-turnbreakfix: fix budget spent; settling the turn with the distilled summary instead of continuing.", "info");
+				return {
+					entries: [
+						...event.entries,
+						// Omit the truncated message from the model context; the
+						// original stays in the session file.
+						{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
+						{
+							type: "custom_message",
+							customType: SETTLE_CUSTOM_TYPE,
+							content: `${MARKER}\n\n${summary}`,
+							display: true,
+						},
+					],
+					continue: false,
+				};
 			}
 
 			ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");

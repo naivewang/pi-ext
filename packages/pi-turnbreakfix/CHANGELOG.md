@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1
+
+- **Graceful settle when the fix budget is spent — makes the observed break
+  non-breakable.** Field triage found the recurring break: an open-ended
+  deliberation at a high thinking level re-truncates after every repair,
+  spending the 3-continuation budget; the extension then proposed *nothing*
+  and the turn ended **broken**. Now, when case 1's budget is spent, the
+  extension distills the truncated thinking once more and delivers the summary
+  as *visible* content, settling the turn cleanly. The turn never ends broken —
+  it ends with the analysis. No continuation is requested, so there is no loop.
+  (The task may still need a re-prompt: nothing caps an open-ended deliberation's
+  thinking without changing the session's thinking level, which is out of scope
+  by design.)
+- README records the extension's design principle: unblock any turn break,
+  never introduce one — every uncertain path proposes nothing and lets pi's
+  built-in recovery settle the turn.
+
 ## 0.2.0
 
 - **Mid-answer truncation nudge (case 2).** When a turn stops at the output

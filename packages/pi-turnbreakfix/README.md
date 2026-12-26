@@ -2,6 +2,12 @@
 
 Two repair mechanisms for broken turns in [pi](https://github.com/earendil-works/pi):
 
+> **Design principle:** the goal is to unblock any turn break and never
+> introduce a new one. Every repair path proposes nothing on any uncertainty
+> and lets pi's built-in recovery or normal settlement settle the turn —
+> turnbreakfix may only ever turn a broken turn into a working one, never the
+> reverse.
+
 ## 1. Mid-thinking turn-break fix
 
 When the model's thinking exceeds the output limit, the turn stops mid-thinking
@@ -19,8 +25,15 @@ block):
    instead of re-deriving the analysis (append-only `context_edit`: the
    original truncated message stays in the session file, browsable via
    `/tree`),
-3. continues the turn once, so the model picks up from the summary instead of
-   starting over.
+3. continues the turn, so the model picks up from the summary instead of
+   starting over (up to 3 continuations per run); and
+4. **graceful settle when the budget is spent** (added in 0.2.1): if the turn
+   keeps re-truncating and the 3-continuation budget is used up, the extension
+   distills once more and delivers the summary as *visible* content, settling
+   the turn cleanly. The turn never ends broken — it ends with the analysis.
+   (Nothing caps an open-ended deliberation's thinking without changing the
+   session's thinking level, which is out of scope; the task may still need a
+   re-prompt.)
 
 **Case 2 — turn stopped mid-answer after thinking** (last content block is
 text, thinking present earlier in the message; added in 0.2.0): the thinking
@@ -29,11 +42,12 @@ extension appends a hidden nudge ("continue exactly from where you left
 off") and continues the turn. No context edit: the partial answer stays in
 context.
 
-Guards: max 3 fixes per run (shared by both cases); on any failure (distill
-error, Esc, empty summary, budget exhausted) nothing is proposed and pi's
-built-in truncated-response recovery or normal settlement takes over.
-Truncation with no thinking at all, and context-overflow cases, are
-deliberately out of scope.
+Guards: max 3 continuations per run (shared by both cases). When case 1's
+budget is spent the turn is gracefully settled with a visible summary (above)
+rather than left broken. On any failure that leaves no summary to deliver
+(distill error, Esc, empty summary) nothing is proposed and pi's built-in
+truncated-response recovery or normal settlement takes over. Truncation with
+no thinking at all, and context-overflow cases, are deliberately out of scope.
 
 ## 2. Patient server-break retries (10x window)
 

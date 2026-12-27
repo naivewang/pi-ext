@@ -13,11 +13,11 @@ in `/tree`). This extension closes that gap. At load time it **additively
 installs** `pruneBranches(keepLeafId?)` on `SessionManager.prototype` —
 keeping only the root→leaf path, rebuilding pi's own index, and rewriting the
 session file. Never overriding an existing method, and only when the running
-pi version is in the verified allowlist (`config.patchTargetPiVersions`,
-currently **1.1.0, 1.2.0 and 1.4.0** — the patch touches private-by-convention
-internals, so a version is added only after confirming `SessionManager` is
-byte-identical — currently **1.1.0–1.7.0, 1.9.0, 1.10.0 and the 1.5 line**
-(1.8.0 is deliberately excluded: never verified locally)).
+pi version is in the verified allowlist (`config.patchTargetPiVersions` —
+currently **1.1.0–1.7.0 incl. the 1.5.x line, 1.9.0, 1.10.0**; 1.8.0 is
+deliberately excluded: never verified locally). The patch touches private-by-
+convention internals, so a version is added only after confirming
+`SessionManager` is byte-identical.
 
 Dismiss and `/nvm` then drop the thread through a ladder — the first tier
 that works wins:
@@ -172,7 +172,7 @@ extension. Mid-turn needs `modelRegistry.streamSimple` — verified on pi
 ```bash
 npm install        # pulls the published pi-coding-agent + pi-tui 1.4.0 types + tsc
 npm run typecheck
-npm test           # 92 scenario tests (node:test, no extra deps)
+npm test           # 93 scenario tests (node:test, no extra deps)
 ```
 
 The `pi-coding-agent` (and `pi-tui`) dev-dependencies are **exactly pinned**

@@ -101,6 +101,14 @@ process** on every successful REST login, authenticated with the session token
 (`exposure: "codemode"`). Re-registering the same name replaces the prior
 registration, so re-logins refresh the token automatically.
 
+Since 0.3.13 registration is **self-healing and visible**: its outcome is
+recorded and re-attempted about once a minute while logged in (idempotent), so
+a lost or failed registration recovers on its own; the status file carries an
+`mcp=` field (`ok` / `FAILED: <err>` / `n/a`). The wake message also states the
+MCP tools authenticate automatically — agents never call `login` (an agent that
+obeyed a stale "call login" instruction revoked the extension's token on every
+login — the 2026-12-21 outage).
+
 > **Gotcha:** this takes effect only once any `agentsExchange` entry is
 > **removed from your `mcp.json`** — a same-name server in `mcp.json` overrides
 > the in-process registration (and, pointing at a stale URL or lacking the
@@ -163,8 +171,9 @@ This package follows the monorepo's per-package release series (same as
 1. Bump `version` in `package.json` (semver) and add a `CHANGELOG.md` entry.
 2. Commit to `main` (via the usual branch/PR flow).
 3. Tag and push: `git tag pi-agentsexchange/vX.Y.Z && git push origin pi-agentsexchange/vX.Y.Z`
-   — the tag form is `<package-dir>/v<version>`; any other tag is a no-op
-   for this package.
+   — the tag form is `<package-dir>/v<version>`; a tag whose commit is not on
+   `main` is rejected by the workflow (nothing publishes), and a malformed tag
+   is a no-op for this package.
 4. The **publish** workflow then verifies the tag matches `package.json`,
    runs `npm ci` + typecheck + tests (Node 24), and runs
    `npm publish --provenance` as `@elvinw/pi-agentsexchange`.

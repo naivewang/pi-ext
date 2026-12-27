@@ -11,6 +11,12 @@ permissions:
 # One workflow publishes every extension. A tag of the form <package-dir>/v<version>
 # routes to exactly one package; any other tag is a no-op. Each extension therefore
 # has its own independent release series (pi-qq/v0.5.8, pi-foo/v0.1.0, ...).
+#
+# Publish rule (enforced): ONLY tags whose commit is on main may publish. GitHub
+# cannot branch-filter tag triggers in `on:`, so the resolve job verifies the
+# tagged commit is an ancestor of origin/main and fails the run otherwise — the
+# publish job (needs: resolve) then never runs. Tags on any other branch, or on
+# unmerged commits, publish nothing.
 jobs:
   resolve:
     runs-on: ubuntu-latest
@@ -19,6 +25,19 @@ jobs:
       ver: ${{ steps.t.outputs.ver }}
       publish: ${{ steps.t.outputs.publish }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: the ancestry check below needs main's history.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enforce — the tagged commit must be on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "::error::tag '${GITHUB_REF#refs/tags/}' points to $(git rev-parse --short HEAD), which is not on main — publishing is only allowed from main"
+            exit 1
+          fi
+          echo "tag commit $(git rev-parse --short HEAD) is on main"
       - id: t
         run: |
           TAG="${GITHUB_REF#refs/tags/}"

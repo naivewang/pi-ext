@@ -1,38 +1,32 @@
 # pi-lazy-compact
 
-One design — **lazy compaction** — in two layers:
+**Context-spill compaction** — deterministic, zero-LLM compaction for pi,
+plus lazy re-read of everything it spills. When pi fires compaction, the
+hook **immediately returns a spill document** in place of the old region —
+no LLM call, no prefill, instant, cannot 400 — and writes the full pre-spill
+context to a dump file. Spilled detail stays recoverable: `history_pull(from,
+to?)` re-reads an entry-ID span (tail-appended tool result → the next turn is
+a cache read + the pulled chunk), or read the dump file / raw session file.
 
-1. **An installable pi extension** (`extensions/`) that implements the whole
-   design against the real extension API — hot postfix summary with the
-   `compact_ack` contract, retry ladder and legacy fallback, archive +
-   `history_pull` lazy prefill, pinned protocol-tool template.
-2. **Prefix-cache proofs** against a fake pi infra (`test/`). No real LLM is
-   called in the tests: the "provider" is a prefix-cache oracle that
-   measures, per request, how much of the prompt is a cache read vs a fresh
-   prefill. The only thing under test there is the shape of the request
-   sequence: "does request N+1 start with request N?"
+Two pinned protocol tools — registered from turn 0 and never changed, so the
+tool list never adds a prefix-invalidation axis:
 
-Three parts, one invariant — *every new request starts with the last one*,
-except at batched rewrite boundaries:
+| Tool | What it does |
+|---|---|
+| `history_pull` | re-read a spilled span on demand |
+| `context_postfix` | agent-initiated partial compaction of recent settled turns (0.4.0) |
 
-| Part | File | Idea |
-|---|---|---|
-| **A. hot summary** | `test/part-a-hot-summary.test.ts` | generate the compaction summary as a side-channel request that strictly extends the last live request (same model, system, tools, messages + one appended "call `compact_ack`" instruction) instead of pi's fresh separate-prompt call |
-| **B. archive + on-demand pull** | `test/part-b-archive-pull.test.ts` | the summary is a two-tier document — head-ups (always in-context) + an Archive of addressable skim lines; the agent pulls an entry's raw detail on demand via `history_pull`; the chunk lands at the TAIL as a tool result; consumed lines are dropped only at the next compaction |
-| **C. pinned tool template** | `test/part-c-tool-template.test.ts` | both protocol tools are bundled into the tool template at session start; the template never changes, so the only prefix breaks in the session are compaction rebuilds |
-| **D. ack ladder logic** | `test/part-d-ladder.test.ts` | the protocol decision logic itself (what counts as compliance, retry messages, archive/doc construction) — pure, tested without pi |
+Pure logic lives in `lazy-compact-core.ts` / `postfix-core.ts` (no pi
+imports); the pi wiring is `lazy-compact.ts`. The prefix-cache proofs that
+shaped the design live in `test/` (fake infra + part-a–h).
 
-The real extension (`extensions/lazy-compact.ts` + `lazy-compact-core.ts`)
-implements the same three parts on the actual pi API — see below.
+Version history: 0.3.0 → 0.5.1 below; the pre-0.3.0 LLM-summary design is
+retired — its record is [CHANGELOG.md](CHANGELOG.md) ("0.2.10 and earlier")
+and the v0.2.9 tarball.
 
 One-liner: **pin the form, stream the data, page the detail.**
 
 ## 0.3.0 — the redesign: compaction IS the context spill
-
-> **Read this first (0.3.0, user-directed).** The LLM-summary design below
-> (Part A, v0.2.x) is **retired**. Compaction no longer asks the model for
-> anything. The sections further down document the 0.2.x path, which is
-> recoverable from the v0.2.9 tarball if ever wanted.
 
 pi's default compaction (an LLM summarization call + a rebuild) is
 **inferior and strictly deprecated** by this extension: it costs full
@@ -94,8 +88,8 @@ smaller tails safe because detail is pullable.
 
 ### 0.3.2 patch — re-read fidelity
 
-Field feedback from a long-running session (80+ spills) showed the re-read
-path truncating exactly the content it exists to recover:
+Field feedback showed the re-read path truncating exactly the content it
+exists to recover:
 
 - **`history_pull` returned 2KB previews.** It reused pi's
   `serializeConversation`, which caps every tool result at 2000 chars, under
@@ -188,20 +182,16 @@ replacement builder — no pi imports); tests: part-e (window), part-f
 
 ## 0.5.0 — spill memory: what deep spill chains do to weak models
 
-> **Field evidence first (session `01a1c32a`, 13 spills, 35B-A3B local model).**
-> The 0.3.x doc bounded its size by discarding exactly the semantic content
-> that makes compaction useful. After N spills the model's in-context memory
-> was: a frozen one-sentence sentinel + hex span IDs + the newest region's
-> labels. What that produced, verbatim from the session file: a decision
-> deadlock re-derived for **9 consecutive ~40K-char thinking turns** (until a
-> compaction happened to break it), a **106K-char thinking block** that ends
-> with the model telling itself to break its own loop, and a **52K-char
-> aborted spiral** ("Outputting. Going. Now." ×N) left in the kept tail,
-> few-shotting every later turn into the same loop. And the model **cannot
-> self-report** any of it: a `/qq` asked "are you experiencing confusions of
-> current context?" — with the full context in front of it — still answered
-> "No. Functionally I'm fine." 0.5.0 fixes the mechanisms, all
-> deterministic, zero-LLM.
+> **Field evidence first.** Long spill chains on a weak local model showed the
+> 0.3.x doc bounded its size by discarding exactly the semantic content that
+> makes compaction useful: after N spills the in-context memory was a frozen
+> sentinel + hex span IDs + the newest region's labels. The result — decision
+> deadlocks re-derived over many consecutive thinking turns, mega-thinking
+> blocks ending in the model telling itself to break its own loop, and
+> aborted spirals poisoning the kept tail and few-shotting later turns into
+> the same loop — and the model **cannot self-report** any of it. 0.5.0 fixes
+> the mechanisms, all deterministic, zero-LLM. (Full field detail:
+> [CHANGELOG.md](CHANGELOG.md) § 0.5.0.)
 
 ### The memory collapse — fixed by the rolling region history
 
@@ -228,7 +218,7 @@ format.
 
 pi fires threshold compaction **after** an assistant turn and **before** the
 next user message exists (`_checkCompaction` runs on the last assistant
-message) — so 0.3.3's forward scan could never find the anchor: 6/13 field
+message) — so 0.3.3's forward scan could never find the anchor: most field
 spills kept a tail starting mid-thought with zero user messages. The fix uses
 what pi already hands the hook — `preparation.isSplitTurn` and
 `turnPrefixMessages` (the split turn's user request):
@@ -263,6 +253,11 @@ edits anything. The suggested remedies are the ones the field session proved
 work: `context_postfix(mode: "omit")` on the spiralled turn, or seeding a
 fresh session from the latest dump.
 
+**Repair-aware (0.5.1):** entries a later `context_edit` tombstones —
+pi-turnbreakfix repairs, pi's built-in overflow recovery, content
+replacements — are skipped: the harness already repaired the turn, so the
+canary stays silent about it. Unrepaired degenerate turns are still flagged.
+
 ### qq interplay — decision: no change
 
 `history_pull` stays **blocked** in `/qq`/`/qqro` side turns: its result is
@@ -294,6 +289,14 @@ spiral skip, canary signatures); part-d updated for the record format.
 ---
 
 ## Background: why pi's compaction costs two full prefills
+
+> **Historical framing (0.2.x era).** The hot-summary mechanism documented
+> from here through Part C was retired in 0.3.0 (compaction is now zero-LLM).
+> Its proofs still matter: the prefix-extension law they established governs
+> the current design — `history_pull` results are tail-appended, the tool
+> template stays pinned, and `context_postfix`'s detached call is measured
+> against the same laws (part-g). The fake infra + part-a–d tests remain in
+> `test/` as the proof harness.
 
 Prefix caches are keyed on the exact token prefix. Today's pi compaction:
 
@@ -444,222 +447,73 @@ npm test                                  # from the root (all packages)
 cd packages/pi-lazy-compact && npm test   # node --test test/**/*.test.ts
 ```
 
-## The real extension (implemented)
+## The real extension
 
-`extensions/lazy-compact.ts` wires the design to pi's actual extension API.
-No pi core changes are needed — everything below exists in the public surface:
+`extensions/lazy-compact.ts` wires the design to pi's actual extension API —
+no pi core changes needed:
 
-**Hot summary (part A)** — the crux is getting the *exact* live request
-prefix from inside an extension:
-
-- `context_with_system` fires before every live LLM call with the full
-  transcript, and its leading system message carries the prompt **and the
-  tool declarations** (`SystemMessage.toolsAdded`; verified in pi-ai
-  `utils/transcript.js` and the extension `runner.js`). The extension
-  snapshots that leading system message (deep clone + leaf id + model id) on
-  every call. The conversation part needs no snapshot: it is rebuilt at
-  compaction time from `sessionManager.buildSessionProjection()` — always
-  current.
-- `session_before_compact` then sends
-  `modelRegistry.complete(model, { messages: [snapSystem, ...projection, instruction] })`.
-  pi-ai's `normalizeContext` passes a pre-folded transcript through
-  untouched, so the request is byte-identical to the live request plus the
-  instruction — and it uses the **same `sessionId`** the live pipeline uses
-  (`sdk.js` passes `sessionManager.getSessionId()`), so routing/cache state
-  is shared.
-- Guards before the hot path (each failure → legacy fallback, except cold
-  start which degrades in cost, not in output):
-  - **no in-memory snapshot** (pi restarted, `/reload`ed, or compaction
-    before any LLM call in this process): try the **disk snapshot**
-    (`~/.pi/agent/lazy-compact/<sessionId>.json`, written on every live
-    call) — the llama.cpp server's KV cache outlives the pi process, so a
-    restored snapshot (validated by the lineage scan) rides a still-warm
-    prefix. If no disk snapshot either: **cold start** — synthesize the
-    leading system message from `getSystemPrompt()` with only the
-    `compact_ack` declaration. Full fresh prefill (legacy-equivalent cost),
-    but the ack contract, retry ladder and two-tier doc still apply.
-  - **abort** (escape during compaction): no retry on a dead signal, no
-    misleading "non-compliance" — the handler returns `{cancel: true}` and
-    pi reports the cancellation once.
-  - **prefix-lineage drift** since the snapshot → legacy. The scan is over
-    raw branch entries between the snapshot leaf and the current leaf: pure
-    appends (messages, usage, labels, session info) keep the lineage intact
-    — the leaf is *always* ahead of the snapshot in the common case, because
-    the turn's final assistant message lands after the last request. Drift =
-    `model_change`, `thinking_level_change`, `context_edit`, `compaction`,
-    `branch_summary`, or `custom` entries (tool loads etc.), or the snapshot
-    leaf missing from the branch (tree navigation).
-  - no model → legacy.
-- Ladder: attempt 1 → `extractAck` (dual contract: `compact_ack` tool call
-  with summary ≥ 80 chars, **or** a `<compaction_summary> …
-  </compaction_summary>` text block; a marker block clipped at
-  `stopReason: "length"` is accepted, flagged truncated) → on failure one
-  **cache-warm retry** (append the offending response + a forceful
-  re-instruction — still a prefix extension of attempt 1; skipped with an
-  explanation when the append would exceed the context window) → on failure
-  **COLD RECOVERY** (0.2.8): one full-prefill attempt with the synthesized
-  system message — still *our* protocol (ack contract, two-tier doc), never
-  pi's legacy compaction → on failure **PANIC CONTEXT SPILL** (0.2.8,
-  model-free, always succeeds): the previous compaction summary becomes the
-  head-ups tier, the archive index records the spilled region (fully
-  pullable via `history_pull`), and an explicit "NOT summarized — pull up
-  before answering" warning is baked in. The session **continues** from the
-  spill at reduced fidelity; a full dump is also written to
-  `~/.pi/agent/lazy-compact/dumps/<sessionId>-<ts>.md` (seed a fresh session
-  from it if you ever want a clean restart). Aborts (your escape) cancel
-  cleanly without a dump. The session is never killed and never handed to
-  pi's legacy compaction.
-- The ack response is never persisted: it is parsed out of the side-channel
-  call and thrown away; only the resulting two-tier document enters the
-  session as the compaction entry's summary.
-
-**Lazy prefill (part B)** — `history_pull(from, to?)` reads the raw branch
-(`sessionManager.getBranch()` — summarized entries are still on disk),
-serializes the span with pi's own `sessionEntryToContextMessages` +
-`convertToLlm` + `serializeConversation`, caps at 12 000 chars. Unknown IDs
-return a self-correcting error listing the current archive spans. The
-document's Archive section lists the spans (real entry IDs, deterministic —
-no model work), one per user-message span of the summarized region.
-
-**Pinned template (part C)** — both tools are registered at extension load
-via `registerTool` (hand-written JSON schemas, zero runtime dependencies
-beyond pi itself) and never touched again. `compact_ack` gets no
-`promptSnippet` (low salience in the system prompt); its description forbids
-live-turn use, and its `execute` is a soft-refusal guardrail for the rare
-rogue live call (the hot compaction call is parsed directly, never executed).
-
-### Changelog (0.2.x — feature-frozen patches)
-- **0.3.0** — **REDESIGN (user-directed, feature freeze lifted): compaction
-  IS the context spill.** No LLM calls at compaction time, ever — the
-  default compaction is strictly deprecated (and monitored via a
-  `session_compact` alarm for `fromExtension:false` entries). The hook
-  returns a deterministic spill doc (previous summary + region digest from
-  `preparation.fileOps` + archive index + re-read channels) and writes the
-  full context to `~/.pi/agent/lazy-compact/dumps/<sessionId>-<ts>.md` on
-  every spill. Re-read is the designed recovery: `history_pull` spans, the
-  dump file, or the raw session file. Retired: hot/cold LLM summarization,
-  `compact_ack`, snapshot capture (recoverable in v0.2.9).
-- **0.2.9** — **never-legacy hardening + self-diagnosing entries** (found
-  while debugging a full-prefill report on another machine): pi's extension
-  runner *silently swallows* errors thrown by a `session_before_compact`
-  handler and degrades to legacy compaction (full prefill,
-  `fromHook: false`). The whole handler body is now wrapped in a
-  last-line-of-defense try/catch that degrades to the model-free panic
-  spill instead — a thrown error can no longer produce a legacy full
-  prefill. Every compaction entry now persists `details.lazyCompact`
-  (`tier: "hot" | "cold-start" | "cold-recovery" | "spill"`, `note`,
-  `promptTokens`, and on spill the `error`/`dump`), so the session file
-  itself tells you exactly which tier ran.
-- **0.2.8** — **panic context spill**: compaction failure no longer stalls
-  the session. New ladder: hot → **cold recovery** (one full-prefill
-  attempt with the synthesized system, our protocol) → **model-free panic
-  spill** (previous summary as head-ups + archive index + explicit
-  "NOT summarized — pull up via `history_pull`" warning). The session
-  continues immediately from the spill doc at reduced fidelity; the spilled
-  region stays fully pullable. The full dump file (0.2.7) is still written
-  as the off-session artifact. Triggered on any failure: drift,
-  non-compliance, provider errors, no model, no system prompt.
-- **0.2.7** — **fail-closed, no legacy fallback** (user design rule): on
-  any compaction failure (drift, non-compliance after retry, provider
-  error, no model, no system prompt) the extension now dumps everything to
-  `~/.pi/agent/lazy-compact/dumps/<sessionId>-<ts>.md` — metadata, the
-  previous compaction summary, the archive index, and the full
-  compaction-aware session context — then tells the user to start a new
-  session and salvage from the dump, and cancels the compaction so the
-  session is never silently re-summarized by the legacy path. Rationale:
-  at the context ceiling the legacy path is a 50–60k-token full prefill
-  that can itself 400; a clean dump + manual salvage beats a possibly-worse
-  automatic summary. Aborts remain clean cancels (no dump).
-
-- **0.2.6** — `usage.cost` survives the retry merge. pi 1.5.0's TUI footer
-  reads `usage.cost.total` unconditionally; the old top-level-numeric-only
-  `sumUsage` silently dropped the nested `cost` object on the retry path,
-  and the stored compaction entry then crashed the 1.5.0 render loop
-  (`TypeError: Cannot read properties of undefined (reading 'total')`).
-  `sumUsage` now merges `cost` leaf-wise (numbers summed, non-numbers
-  kept). Entries written before this fix are repaired once with
-  `python3 scripts/repair-sessions.py` (idempotent).
-- **0.2.5** — ceiling-aware request sizing, aligned to pi's compaction
-  math: prompt estimated with pi's exported `estimateTokens()` (per
-  message, conservative); output budget = remaining context headroom
-  (`contextWindow − promptTokens`, floor 2048) — the same approach as pi's
-  own summarization call (#9512), which at the compaction trigger point is
-  ≈ `compaction.reserveTokens`; the retry only fires when
-  `usage.input + usage.output + estimateTokens(retrial) < contextWindow`
-  (otherwise it says so and goes straight to legacy instead of 400-ing);
-  a `<compaction_summary>` block clipped at `stopReason: "length"` is
-  accepted and flagged `(truncated at output limit)` — an unclosed block
-  with `stopReason: "stop"` is still non-compliant.
-- **0.2.4** — forceful protocol message for weak/local models: opens with
-  `STOP. STOP. STOP. / This is NOT a user message`, closes with
-  `GENERATE THE COMPACTION SUMMARY NOW` (primacy + recency); the tool-call
-  option explicitly says FILL the `summary` argument (never empty);
-  non-compliance notifications include the first 200 chars of the model's
-  actual reply.
-- **0.2.3** — dual-contract ack: the `compact_ack` tool call is preferred,
-  but a summary wrapped in `<compaction_summary> … </compaction_summary>`
-  is also accepted when no tool call is present (deterministic validation:
-  well-formed marker, min length). Pinned tool templates unchanged.
-- **0.2.2** — disk-persisted snapshot (`~/.pi/agent/lazy-compact/
-  <sessionId>.json`, written on every live call, restored + lineage-
-  validated at compaction) so the hot path survives pi restart/`/reload`
-  while the llama.cpp cache is still warm; clean abort handling (no retry
-  on a dead signal, `{cancel: true}`, no false "non-compliance").
-- **0.2.1** — cold-start path: compaction before any LLM call in-process
-  (resume/fork of an already-large session) synthesizes the leading system
-  message from `getSystemPrompt()` + the `compact_ack` declaration instead
-  of warning and falling back.
-- **0.2.0** — drift guard fixed: replaced the always-false snapshot-leaf
-  check with a prefix-lineage scan over raw branch entries.
+- **Spill compaction** — `session_before_compact` returns the spill doc
+  immediately (`buildSpillDoc` in `lazy-compact-core.ts`: head-ups + region
+  digest from pi's `preparation.fileOps` + archive spans + re-read channels;
+  rolling 5-region history with labels since 0.5.0). The full pre-spill
+  context is written to `~/.pi/agent/lazy-compact/dumps/<sessionId>-<ts>.md`
+  on every spill. The hook always produces the compaction (or a clean cancel
+  on abort/error), so pi's legacy LLM compaction never runs; a
+  `session_compact` listener alarms loudly if a legacy (`fromExtension:
+  false`) compaction ever lands.
+- **Tail alignment (0.3.3 / 0.5.0)** — `resolveTailStart` keeps the
+  post-spill tail self-contained: move the cut back to the turn's user
+  message when the split turn's prefix is small (≤ 24k chars), otherwise
+  carry the request into the doc as a bounded anchor; a leading aborted
+  spiral (> 8k chars) is skipped at the head of the tail.
+- **Re-read** — `history_pull(from, to?)` reads the raw branch (summarized
+  entries are still on disk), serializes the span faithfully (no 2KB
+  previews; 200k-char headroom cap), and tail-appends it as a tool result.
+  Unknown IDs get a self-correcting error pointing at the dump / session
+  file.
+- **Degeneration canary (0.5.0 / 0.5.1)** — a per-spill `agent_settled`
+  watcher flags aborted spirals / stalled loops / mega-thinking in the
+  post-compaction turns (advisory only, once per spill), and skips entries a
+  later `context_edit` tombstones — pi-turnbreakfix repairs and pi's own
+  overflow recovery are never flagged.
+- **Agent-initiated partial compaction (0.4.0)** — `context_postfix`
+  (`postfix-core.ts`: window resolution, guards, replacement builder — pure,
+  no pi imports) compacts the N most recent settled turns with an
+  agent-guided summary, applied as append-only `context_edit` entries.
+  Failure-safe: any problem → zero edits applied, loud tool error, window
+  intact. The detached call carries the tool call's abort signal and is
+  governed by pi's global HTTP idle timeout like every other request (0.5.0
+  removed the bespoke silence timer).
+- **Diagnostics** — `scripts/spill-anatomy.mjs <session.jsonl>` (per
+  compaction: doc size, nesting depth, kept-tail size, next turn's usage)
+  and `scripts/tool-focus.mjs <session.jsonl>` (per-turn context size,
+  distance since the last tool-call example, thinking size, stop reason,
+  heavy-thinking shortlist).
 
 ### Install
 
 ```bash
-# already done on this machine (symlink, auto-discovered via package.json
-# `pi.extensions` manifest):
-ln -s ~/pi-ext/packages/pi-lazy-compact ~/.pi/agent/extensions/pi-lazy-compact
-# then /reload inside pi (or just start pi)
+pi install npm:pi-lazy-compact
 ```
 
-Or `pi install npm:pi-lazy-compact` once published. Smoke-tested:
-a fresh session's declared tool list is
-`read, bash, edit, write, compact_ack, history_pull` — the pinned template
-is live.
+Then `/reload` inside pi (or just start pi). A fresh session's declared tool
+list includes the two pinned protocol tools (`history_pull`,
+`context_postfix`) — the `compact_ack` tool of the retired 0.2.x design is
+gone.
 
 ### Trying it on a real case
 
 1. Run a normal long session (any task; ~20+ turns or until the context
    threshold approaches).
 2. Trigger compaction: `/compact` (or let the threshold fire).
-3. Expected notifications: `lazy-compact: hot compaction OK — N archive
-   spans, summary M chars`. Any `falling back to pi's default (legacy)
-   …` line tells you which guard fired.
-4. In the next turn, ask for something that only the summarized region
+3. Expected: a `context spill — N spans, ~M tokens spilled (no LLM call);
+   session continues; re-read via history_pull or <dump path>`
+   notification. The compaction entry's `details.lazyCompact` records the
+   spill (and the tail adjustment).
+4. In the next turn, ask for something that only the spilled region
    contains (an exact earlier error message, a command you ran, a file's
    earlier state). The model should call `history_pull` with an Archive span
    and answer from the pulled raw text.
-5. Check the session file: the compaction entry's `summary` starts with
-   `# Session summary (lazy-compact)` and has the Archive section; its
-   `usage` shows the hot call's token accounting (mostly cache reads on a
-   real caching provider).
-
-### Known hazards (v1)
-
-- **Cache TTL**: the hot request must run while the live prefix is still
-  warm. Compaction fires at threshold/overflow (prefix is seconds old —
-  fine); a manual `/compact` hours after the last turn can miss TTL and pay
-  a fresh prefill — correct, just not cheap.
-- **Anthropic thinking budgets**: with budget-based thinking the cache key
-  includes `budget_tokens` derived from `max_tokens` (see
-  `dist/core/cache-warmer.js` `isReplayable`). The hot call uses
-  `maxTokens: 8192`; if the live session runs a different thinking budget,
-  the *thinking dimension* of the key may differ. Watch the usage numbers on
-  the first real run.
-- **Tool-generation drift**: if the tool list changes after the snapshot
-  (tool_search load, MCP toggle), the replay carries the stale leading
-  system message → correct content, degraded cache. The leaf/prompt/model
-  guards catch the common cases; the rest degrades gracefully.
-- **Summary quality depends on the model's compliance**: that is exactly
-  what the ladder is for — worst case is stock pi compaction.
-- The post-compaction rebuild (prefill 2) still happens — it is inherent to
-  any middle-deletion; it just rebuilds the *small* context.
+5. Check the session file: the compaction entry's `summary` is the spill doc
+   (Head-ups / Region digest / Archive / Past regions); the dump file under
+   `~/.pi/agent/lazy-compact/dumps/` carries the full pre-spill context.

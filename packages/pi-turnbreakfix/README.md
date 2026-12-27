@@ -2,11 +2,16 @@
 
 Two repair mechanisms for broken turns in [pi](https://github.com/earendil-works/pi):
 
-> **Design principle:** the goal is to unblock any turn break and never
-> introduce a new one. Every repair path proposes nothing on any uncertainty
-> and lets pi's built-in recovery or normal settlement settle the turn —
-> turnbreakfix may only ever turn a broken turn into a working one, never the
-> reverse.
+> **Design principles:**
+> - The goal is to unblock any turn break and never introduce a new one. Every
+>   repair path proposes nothing on any uncertainty and lets pi's built-in
+>   recovery or normal settlement settle the turn — turnbreakfix may only ever
+>   turn a broken turn into a working one, never the reverse.
+> - **The extension never ends a length-truncated turn** (0.3.0). Ending a turn
+>   the user expects to keep working *is* a turn break — so every recognized
+>   truncation is repaired and continued, and `Esc` remains the user's stop
+>   lever. (The 0.2.1 "graceful settle" that ended the turn once a budget was
+>   spent was removed for exactly this reason.)
 
 ## 1. Mid-thinking turn-break fix
 

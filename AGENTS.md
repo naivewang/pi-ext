@@ -28,9 +28,11 @@ Releases are tag-driven: `.github/workflows/publish.yml` publishes
    ```
 
 4. The workflow verifies the tag version matches `package.json`, runs that
-   package's typecheck + tests, and publishes with provenance. Any other tag
-   is a no-op — every extension publishes independently off one shared
-   workflow.
+   package's typecheck + tests, and publishes with provenance. A tag whose
+   commit is **not on `main`** fails the resolve job and publishes nothing
+   (enforced in-workflow — GitHub can't branch-filter tag triggers); a
+   malformed tag is a no-op. Every extension publishes independently off one
+   shared workflow.
 
 ## Tests & typecheck
 
@@ -39,7 +41,9 @@ Releases are tag-driven: `.github/workflows/publish.yml` publishes
   them per package.
 - Tests are `node --test` on TypeScript files — requires Node ≥ 23.6 (CI
   uses Node 24). Some distro Node builds lack compiled-in TypeScript
-  support (`ERR_NO_TYPESCRIPT`); use a Node 24+ binary locally in that case.
+  support (`ERR_NO_TYPESCRIPT`); use a Node 24+ binary locally in that case,
+  or compile to JS and run the compiled tests:
+  `tsc extensions/<ext>.ts test/*.test.ts --module nodenext --moduleResolution nodenext --target es2022 --strict --rewriteRelativeImportExtensions --outDir .test-dist --skipLibCheck && node --test .test-dist/test/*.test.js`
 
 ## Adding a new package
 

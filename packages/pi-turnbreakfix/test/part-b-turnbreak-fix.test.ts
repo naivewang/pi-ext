@@ -152,28 +152,27 @@ test("nudges a continuation when the answer truncates after thinking", async () 
 	assert.ok(notifications.some((n) => n.message.includes("truncated mid-answer")));
 });
 
-test("nudge path shares the fix budget with the distill path", async () => {
-	const { turnEnd, agentStart } = setup();
+test("nudge path has no budget cap: every mid-answer truncation continues (0.3.0)", async () => {
+	const { turnEnd } = setup();
 	const nudgeEvent = () => createTurnEndEvent(assistantMessage([
 		{ type: "thinking", thinking: "reasoning..." },
 		{ type: "text", text: "partial answer..." },
 	]));
 
-	for (let i = 1; i <= 3; i++) {
-		const { ctx } = createTurnCtx();
-		assert.ok(await turnEnd(nudgeEvent(), ctx), `nudge ${i} must fix`);
+	// 0.3.0: the extension never ends a length-truncated turn — the nudge is
+	// cheap (no distillation call), so it keeps going past the old budget of 3.
+	for (let i = 1; i <= 6; i++) {
+		const { ctx, completeCalls } = createTurnCtx();
+		const result = await turnEnd(nudgeEvent(), ctx);
+		assert.ok(result, `nudge ${i} must fix`);
+		assert.equal(result.continue, true, `nudge ${i} continues the turn`);
+		assert.equal(completeCalls(), 0, `nudge ${i}: no distillation`);
 	}
-	// Budget exhausted: no fix.
-	assert.equal(await turnEnd(nudgeEvent(), createTurnCtx().ctx), undefined);
-
-	// New run resets the budget.
-	agentStart();
-	assert.ok(await turnEnd(nudgeEvent(), createTurnCtx().ctx));
 });
 
 // ── Loop guard ─────────────────────────────────────────────────────────────
 
-test("loop guard: 3 continuations then graceful settle; reset by agent_start", async () => {
+test("no budget cap: continuations never end the turn; directive escalates after 3 repairs", async () => {
 	const { turnEnd, agentStart } = setup();
 
 	for (let i = 1; i <= 3; i++) {
@@ -184,54 +183,65 @@ test("loop guard: 3 continuations then graceful settle; reset by agent_start", a
 		assert.equal(completeCalls(), 1);
 	}
 
-	// 4th truncation within the same run: budget spent → graceful settle. The
-	// turn is settled with a visible summary (continue: false), never left broken.
+	// 4th truncation within the same run: budget spent → FINAL-PUSH
+	// continuation (0.3.0): still continue:true — the turn is never ended by
+	// the extension — with the escalated final-answer directive.
 	const exhausted = createTurnCtx();
-	const settle = await turnEnd(truncatedEvent(), exhausted.ctx);
-	assert.ok(settle, "budget spent must still settle the turn, not give up");
-	assert.equal(settle.continue, false);
+	const finalPush = await turnEnd(truncatedEvent(), exhausted.ctx);
+	assert.ok(finalPush, "budget spent must continue the turn, not end it");
+	assert.equal(finalPush.continue, true, "the extension never ends a length-truncated turn");
 	assert.equal(exhausted.completeCalls(), 1);
+	const pushMessage = finalPush.entries.find((e: any) => e.type === "custom_message") as { content: string };
+	assert.match(pushMessage.content, /STOP DELIBERATING/);
+	assert.ok(exhausted.notifications.some((n) => n.message.includes("final-push")));
 
-	// A new run resets the budget (continuations available again).
+	// A new run resets the escalation (standard directive again).
 	agentStart();
 	const afterReset = createTurnCtx();
 	const result = await turnEnd(truncatedEvent(), afterReset.ctx);
 	assert.ok(result);
 	assert.equal(result.continue, true);
 	assert.equal(afterReset.completeCalls(), 1);
+	const resetMessage = result.entries.find((e: any) => e.type === "custom_message") as { content: string };
+	assert.ok(!resetMessage.content.includes("STOP DELIBERATING"), "new run uses the standard directive");
+	assert.ok(resetMessage.content.includes(SUMMARY_DIRECTIVE));
 });
 
-// ── 0.2.1: graceful settle (make the observed break non-breakable) ─────────
+// ── 0.3.0: final push (the extension never ends a length-truncated turn) ───
 
-test("graceful settle: budget spent delivers a visible summary and settles the turn", async () => {
+test("final push: budget spent continues with the final-answer directive — never settles", async () => {
 	const { turnEnd } = setup();
-	// Spend the budget with 3 continuations.
+	// Spend the standard budget with 3 continuations.
 	for (let i = 0; i < 3; i++) {
 		const r = await turnEnd(truncatedEvent(), createTurnCtx().ctx);
 		assert.equal(r.continue, true);
 	}
 
-	// 4th truncation: graceful settle instead of giving up.
+	// 4th truncation: final-push continuation instead of the old graceful
+	// settle. Same repair mechanics (omit + summary), escalated directive,
+	// continue:true — the turn is never ended by the extension.
 	const { ctx, notifications } = createTurnCtx();
 	const result = await turnEnd(truncatedEvent(), ctx);
-	assert.ok(result, "must settle the turn, not leave it broken");
-	assert.equal(result.continue, false);
+	assert.ok(result, "must continue the turn, not end it");
+	assert.equal(result.continue, true);
 	assert.equal(result.entries.length, 2);
 	const [edit, message] = result.entries;
 	assert.deepEqual(edit, { type: "context_edit", targetId: "entry-42", replacement: null });
 	assert.equal(message.type, "custom_message");
-	assert.equal(message.customType, "turnbreakfix-settle");
-	assert.equal(message.display, true, "settle summary is visible to the user");
-	assert.equal(message.content, `${MARKER}\n\nDISTILLED SUMMARY`);
-	assert.ok(notifications.some((n) => n.message.includes("settling the turn")));
+	assert.equal(message.customType, "turnbreakfix-summary");
+	assert.equal(message.display, false);
+	assert.ok(message.content.startsWith(`${MARKER}\n\nDISTILLED SUMMARY\n\n`));
+	assert.ok(message.content.includes("STOP DELIBERATING"), "escalated final-answer directive");
+	assert.ok(!message.content.includes(SUMMARY_DIRECTIVE), "standard directive replaced by the final push");
+	assert.ok(notifications.some((n) => n.message.includes("final-push")));
 });
 
-test("graceful settle: a failed distillation at budget still proposes nothing", async () => {
+test("final push: a failed distillation still proposes nothing", async () => {
 	const { turnEnd } = setup();
 	for (let i = 0; i < 3; i++) {
 		await turnEnd(truncatedEvent(), createTurnCtx().ctx);
 	}
-	// Budget spent AND distill fails: no summary to deliver → propose nothing.
+	// Budget spent AND distill fails: no summary → nothing to continue with.
 	const { ctx, notifications } = createTurnCtx({ completeError: new Error("server exploded") });
 	assert.equal(await turnEnd(truncatedEvent(), ctx), undefined);
 	assert.match(notifications.at(-1)?.message ?? "", /distilling failed/);

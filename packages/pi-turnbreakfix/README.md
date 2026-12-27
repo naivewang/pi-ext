@@ -26,14 +26,14 @@ block):
    original truncated message stays in the session file, browsable via
    `/tree`),
 3. continues the turn, so the model picks up from the summary instead of
-   starting over (up to 3 continuations per run); and
-4. **graceful settle when the budget is spent** (added in 0.2.1): if the turn
-   keeps re-truncating and the 3-continuation budget is used up, the extension
-   distills once more and delivers the summary as *visible* content, settling
-   the turn cleanly. The turn never ends broken — it ends with the analysis.
-   (Nothing caps an open-ended deliberation's thinking without changing the
-   session's thinking level, which is out of scope; the task may still need a
-   re-prompt.)
+   starting over, and
+4. **escalates after 3 standard repairs** (0.3.0): if the turn keeps
+   re-truncating, the directive escalates to a *final push* demanding an
+   immediate final answer ("STOP DELIBERATING… write your FINAL answer
+   NOW"). The extension **never ends a length-truncated turn**: the 0.2.1
+   "graceful settle" ended the turn once a budget was spent, but ending it was
+   itself experienced as a turn break, so it was removed. `Esc` remains the
+   stop lever; a completed (non-length) response ends the turn naturally.
 
 **Case 2 — turn stopped mid-answer after thinking** (last content block is
 text, thinking present earlier in the message; added in 0.2.0): the thinking
@@ -42,12 +42,12 @@ extension appends a hidden nudge ("continue exactly from where you left
 off") and continues the turn. No context edit: the partial answer stays in
 context.
 
-Guards: max 3 continuations per run (shared by both cases). When case 1's
-budget is spent the turn is gracefully settled with a visible summary (above)
-rather than left broken. On any failure that leaves no summary to deliver
-(distill error, Esc, empty summary) nothing is proposed and pi's built-in
-truncated-response recovery or normal settlement takes over. Truncation with
-no thinking at all, and context-overflow cases, are deliberately out of scope.
+Guards: there is **no continuation cap** (0.3.0) — every recognized truncation
+is repaired and continued; after 3 standard repairs the final-push directive
+takes over. On any failure that leaves no summary to deliver (distill error,
+Esc, empty summary) nothing is proposed and pi's built-in truncated-response
+recovery or normal settlement takes over. Truncation with no thinking at all,
+and context-overflow cases, are deliberately out of scope.
 
 ## 2. Patient server-break retries (10x window)
 
@@ -99,8 +99,8 @@ pi install npm:pi-turnbreakfix
 - **part-b — turn-break fix**: the `turn_end` handler against a fake pi
   harness — happy path (drafts + continuation), the guard table (only
   `length` stop + trailing thinking triggers), distill-failure and
-  empty-summary fallbacks, the 3-fixes-per-run loop guard, and prior-draft
-  preservation.
+  empty-summary fallbacks, the no-cap continuation contract with
+  final-push escalation after 3 repairs, and prior-draft preservation.
 
 Note: Node builds without compiled-in TypeScript support (some distro
 packages) cannot run these tests with the system `node` — that affects

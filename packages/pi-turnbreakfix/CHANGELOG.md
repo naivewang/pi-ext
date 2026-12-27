@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+- **The settle is gone: the extension never ends a length-truncated turn.**
+  Field feedback: the 0.2.1 graceful settle — ending the turn with a visible
+  summary once the 3-continuation budget was spent — was itself experienced as
+  a turn break. Ending a turn the user expects to keep working *is* the break.
+  Now every recognized truncation (case 1 mid-thinking, case 2 mid-answer) is
+  repaired and **continued**, with no cap: case 1 distills + injects the summary
+  + continues; case 2 nudges + continues.
+- **Final-push escalation.** After 3 standard repairs the case-1 directive
+  escalates to a final-push variant demanding an immediate final answer
+  ("STOP DELIBERATING… write your FINAL answer NOW") instead of more
+  deliberation — the standard directive alone was not enough to stop the
+  re-truncation cycle.
+- The continuation budget (`MAX_FIXES_PER_RUN = 3`) now only selects the
+  directive's force; it no longer stops anything. `Esc` remains the user's stop
+  lever; a completed (non-length) response ends the turn naturally. Failure
+  paths are unchanged: with no summary to deliver (distill error, empty
+  summary) nothing is proposed and pi's built-in recovery takes over.
+
 ## 0.2.1
 
 - **Graceful settle when the fix budget is spent — makes the observed break

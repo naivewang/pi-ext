@@ -5,16 +5,26 @@
  *
  * ── 1. Turn-break fix (thinking truncated by the output limit) ─────────────
  *
- * Narrowed scope (by design):
- *   - Trigger: turn_end on an assistant message with stopReason "length"
- *     whose LAST content block is a thinking block (the turn stopped at
- *     thinking). Nothing else is inspected or touched.
- *   - Fix: distill only that last thinking block with one LLM call
- *     (same modelRegistry.complete() path compaction uses), then replace it
+ * Two cases (both: turn_end on an assistant message with stopReason
+ * "length"; nothing else is inspected or touched):
+ *   - Case 1 — the turn stopped INSIDE thinking (LAST content block is a
+ *     thinking block): distill only that last thinking block with one LLM
+ *     call (same modelRegistry.complete() path compaction uses), replace it
  *     in the model's context with:
  *       "your last thinking is too long and caused turn break, here is the
  *        summary of it:" + distilled summary
- *     and continue the turn once so the model can pick up from the summary.
+ *     and continue the turn so the model can pick up from the summary.
+ *     After MAX_FIXES_PER_RUN standard repairs the directive escalates to a
+ *     final-push variant demanding an immediate final answer.
+ *   - Case 2 (0.2.0) — the turn stopped MID-ANSWER after thinking (last
+ *     block is text, thinking intact earlier): nothing to distill; nudge the
+ *     model to continue exactly where it stopped.
+ *
+ * The extension NEVER ends a length-truncated turn (0.3.0): every recognized
+ * truncation is repaired and continued. The 0.2.1 "graceful settle" ended the
+ * turn once a fix budget was spent — but ending it was itself experienced as
+ * a turn break, so it was removed. Esc remains the user's stop lever; a
+ * completed (non-length) response ends the turn naturally.
  *
  * Mechanics (pi 1.11):
  *   - A message truncated mid-thinking contains only thinking block(s), so
@@ -24,10 +34,9 @@
  *   - The summary is delivered as a `custom_message` draft (user role), which
  *     is also what makes `continue: true` legal: pi rejects a continuation
  *     when the projected context ends on an assistant message.
- *   - On any failure (distill error, abort, empty summary, fix budget
- *     exhausted) we propose no drafts and no continuation, so pi's built-in
- *     "recoverable length" recovery (omit + compact + retry once) or normal
- *     settlement takes over.
+ *   - On failure (distill error, abort, empty summary) we propose no drafts
+ *     and no continuation, so pi's built-in "recoverable length" recovery
+ *     (omit + compact + retry once) or normal settlement takes over.
  *
  * ── 2. Patient server-break retries (10x longer window) ────────────────────
  *
@@ -59,10 +68,11 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CUSTOM_TYPE = "turnbreakfix-summary";
-// 0.2.1: visible carrier for the graceful-settle summary, delivered when the
-// fix budget is spent and the turn is settled (instead of continued).
-const SETTLE_CUSTOM_TYPE = "turnbreakfix-settle";
 const MARKER = "your last thinking is too long and caused turn break, here is the summary of it:";
+// 0.3.0: after this many standard repairs the continuation directive
+// escalates to FINAL_PUSH_DIRECTIVE. This is NOT a cap on continuations —
+// the extension never ends a length-truncated turn; the counter only picks
+// how forceful the directive is. Esc remains the user's stop lever.
 const MAX_FIXES_PER_RUN = 3;
 
 // 0.2.0: directive appended to the distillation summary. Without it the model
@@ -70,6 +80,15 @@ const MAX_FIXES_PER_RUN = 3;
 // from it — burning the output budget again and truncating the continuation.
 const SUMMARY_DIRECTIVE =
 	"Continue directly from this summary — the analysis is already done. Produce the answer or next actions now; do not re-derive or restate it, and keep any further thinking brief.";
+
+// 0.3.0: escalated directive used once the standard repair budget is spent.
+// The model has already been continued MAX_FIXES_PER_RUN times and keeps
+// re-truncating, so the standard directive was not enough to stop the
+// deliberation. This version demands an immediate final answer. The turn is
+// STILL continued — the extension never ends it (ending it was itself
+// experienced as a turn break).
+const FINAL_PUSH_DIRECTIVE =
+	"STOP DELIBERATING. This is a final continuation: your previous responses were cut off by the output limit repeatedly. Do not think further, do not re-derive, do not plan, do not restate the summary. Write your FINAL answer or next actions NOW, directly and completely, starting from the summary above. Every sentence spent thinking is another truncation.";
 
 // 0.2.0: nudge for the mid-answer truncation case (thinking intact, answer
 // cut off). Nothing to distill; the partial answer is useful context.
@@ -284,12 +303,16 @@ export default function (pi: ExtensionAPI) {
 
 			if (!ctx.model) return;
 
-			// Loop guard: a continuation that truncates again would re-enter here.
-			// When the budget is spent we do NOT give up and leave the turn broken:
-			// we settle it with the distilled summary instead (see the graceful-settle
-			// branch below). The budget still caps *continuations*, so no loop.
+			// 0.3.0: there is NO budget cap on continuations anymore. A continuation
+			// that truncates again simply re-enters here and gets repaired again —
+			// the extension NEVER ends a length-truncated turn (that ending was
+			// itself experienced as a turn break). After MAX_FIXES_PER_RUN standard
+			// repairs the directive escalates to FINAL_PUSH_DIRECTIVE, demanding an
+			// immediate final answer instead of more deliberation. Esc remains the
+			// user's stop lever; a completed (non-length) response ends the turn
+			// naturally.
 			const budgetExhausted = fixesThisRun >= MAX_FIXES_PER_RUN;
-			if (!budgetExhausted) fixesThisRun += 1;
+			fixesThisRun += 1;
 			ctx.ui.notify("pi-turnbreakfix: turn stopped inside thinking (output limit); distilling the thinking...", "info");
 
 			// Distill ONLY the last thinking block, like compaction distills a
@@ -330,35 +353,17 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Graceful settle (0.2.1): the turn has already been continued
-			// MAX_FIXES_PER_RUN times and keeps re-truncating — an open-ended
-			// deliberation at a high thinking level has no natural stopping point.
-			// Proposing nothing here would leave the turn BROKEN. Instead, deliver
-			// the distilled summary as VISIBLE content and settle the turn cleanly:
-			// it ends with the analysis instead of a dead truncation. No continuation
-			// is requested, so there is no loop. (The task may still need a re-prompt;
-			// nothing caps an open-ended deliberation's thinking without changing the
-			// session's thinking level, which is out of scope by design.)
+			// 0.3.0: no graceful settle. The 0.2.1 settle ended the turn
+			// (continue:false) once the standard repair budget was spent — but
+			// ending the turn IS the turn break the user experiences. The turn is
+			// therefore ALWAYS continued here: same repair mechanics (omit the
+			// truncated message, inject the distilled summary), with the directive
+			// escalating to FINAL_PUSH_DIRECTIVE once the budget is spent.
 			if (budgetExhausted) {
-				ctx.ui.notify("pi-turnbreakfix: fix budget spent; settling the turn with the distilled summary instead of continuing.", "info");
-				return {
-					entries: [
-						...event.entries,
-						// Omit the truncated message from the model context; the
-						// original stays in the session file.
-						{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
-						{
-							type: "custom_message",
-							customType: SETTLE_CUSTOM_TYPE,
-							content: `${MARKER}\n\n${summary}`,
-							display: true,
-						},
-					],
-					continue: false,
-				};
+				ctx.ui.notify("pi-turnbreakfix: standard repair budget spent; final-push continuation — demanding the final answer (the turn will NOT be ended).", "info");
+			} else {
+				ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");
 			}
-
-			ctx.ui.notify("pi-turnbreakfix: thinking distilled; continuing the turn from the summary.", "info");
 
 			return {
 				entries: [
@@ -372,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 					{
 						type: "custom_message",
 						customType: CUSTOM_TYPE,
-						content: `${MARKER}\n\n${summary}\n\n${SUMMARY_DIRECTIVE}`,
+						content: `${MARKER}\n\n${summary}\n\n${budgetExhausted ? FINAL_PUSH_DIRECTIVE : SUMMARY_DIRECTIVE}`,
 						display: false,
 					},
 				],
@@ -386,10 +391,9 @@ export default function (pi: ExtensionAPI) {
 		// distill. Nudge the model to continue exactly where it stopped.
 		// No context edit: the partial text stays in context.
 		if (lastBlock.type === "text" && message.content.some((block) => block.type === "thinking")) {
-			// Same budget as case 1: a continuation that truncates again would
-			// re-enter here.
-			if (fixesThisRun >= MAX_FIXES_PER_RUN) return;
-
+			// 0.3.0: no budget cap here either — a mid-answer truncation is always
+			// nudged to continue (the nudge is cheap: no distillation call), and
+			// the extension never ends the turn. Esc remains the stop lever.
 			fixesThisRun += 1;
 			ctx.ui.notify("pi-turnbreakfix: response truncated mid-answer (output limit); continuing from where it stopped.", "info");
 

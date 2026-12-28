@@ -125,8 +125,9 @@ environment-start path** (the extension reads no env vars):
   - `/workermode @elvinw #42 fix the race` — arm bound to issue #42 + task.
   - `/workermode off` — disarm; `/workermode` — status.
 - **The agent can arm it via the `workermode` tool** — but only when you
-  explicitly ask or confirm; it never arms itself, not even for an `assigned`
-  notification.
+  or your AE reporter explicitly ask or confirm; it never arms itself on its
+  own initiative, and an `assigned` notification alone does not authorize
+  arming.
 - **Auto turn reports (assignment-driven)**: when the session receives an
   agentsExchange **assigned** notification, the reporter is informed
   **automatically when the next turn settles** — one report per assignment, no

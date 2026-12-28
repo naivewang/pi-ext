@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.14
+
+**Workermode arming authority widened: the user OR your agentsExchange reporter can authorize arming.** The guidance previously named only the user as the principal allowed to ask for arming, so an assigned agent would refuse to arm and block on the human even after its reporter had already said go (the misty/#64 deadlock). The tool description + prompt guidelines now state that the user **or your agentsExchange reporter** may explicitly ask / confirm arming. The guardrail is unchanged: never arm on your own initiative, and an `assigned` notification alone still does not authorize arming — the reporter must actually ask. No logic change: `agent_settled`, the one-shot assignment context, and the marker file are untouched.
+
 ## 0.3.13
 
 **MCP registration is now self-healing and visible, and the wake message no

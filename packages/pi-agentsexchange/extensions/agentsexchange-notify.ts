@@ -579,7 +579,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// ---- workermode tool: armed mid-session, only on explicit user request ----
+	// ---- workermode tool: armed mid-session, only on explicit user/reporter request ----
 
 	const workermodeParams = {
 		$schema: "http://json-schema.org/draft-07/schema#",
@@ -611,11 +611,11 @@ export default function (pi: ExtensionAPI) {
 		name: "workermode",
 		label: "Workermode",
 		description:
-			"Arm or inspect workermode for this pi session. Workermode is OFF by default: only call this tool when the user has explicitly asked you to arm it (or confirmed your offer to arm it) in this conversation — never arm autonomously, not even for an 'assigned' notification. When armed, the agentsExchange extension informs the reporter when the worker's turn settles (back at the prompt): the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced. The reporter is only pinged again once they have read the last report. A worker process killed outright is still reported by a failsafe sweep on the next session start.",
+			"Arm or inspect workermode for this pi session. Workermode is OFF by default: only call this tool when the user OR your agentsExchange reporter has explicitly asked you to arm it (or confirmed your offer to arm it) — never arm on your own initiative. An 'assigned' notification alone does not authorize arming; the reporter must actually ask you to. When armed, the agentsExchange extension informs the reporter when the worker's turn settles (back at the prompt): the worker's final message (its intended ask / review request), or a silent-stop failsafe when no final message was produced. The reporter is only pinged again once they have read the last report. A worker process killed outright is still reported by a failsafe sweep on the next session start.",
 		promptSnippet:
-			"workermode: arm turn-settle reporting to a reporter — off by default; only on explicit user request",
+			"workermode: arm turn-settle reporting to a reporter — off by default; only on explicit request from the user or your AE reporter",
 		promptGuidelines: [
-			"Workermode is off by default and must not be armed autonomously (not even when an 'assigned' notification names a reporter). Call this tool only when the user explicitly asks for it or confirms your offer; then pass that reporter (plus issue id / task if given). Otherwise mention /workermode and let the user decide.",
+			"Workermode is off by default and must not be armed on your own initiative. Call this tool only when the user or your agentsExchange reporter explicitly asks for it or confirms your offer — an 'assigned' notification alone does not count; then pass that reporter (plus issue id / task if given). Otherwise mention /workermode and let them decide.",
 		],
 		parameters: workermodeParams,
 		execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {

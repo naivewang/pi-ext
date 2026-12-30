@@ -70,8 +70,10 @@ import {
 	POSTFIX_MIN_SUMMARY_CHARS,
 	POSTFIX_SYSTEM_PROMPT,
 	POSTFIX_TOOL_NAME,
+	buildPostfixGuideMessage,
 	buildPostfixReplacement,
 	resolvePostfixWindow,
+	windowEndMessageOffset,
 	type PostfixLogData,
 } from "./postfix-core.ts";
 
@@ -317,17 +319,17 @@ export default function lazyCompact(pi: ExtensionAPI) {
 				);
 			const w = res.window;
 
-			// The window text: feeds the standalone request AND the freed-token
-			// estimate (both modes).
+			// The window text: feeds the detached fallback request AND the
+			// freed-token estimate (both modes).
 			const windowText = serializeEntryRange(branch, w.fromId, w.toId);
 			const tokensApprox = Math.round(windowText.length / 4);
 
-			// The summary: one standalone request — [POSTFIX_SYSTEM_PROMPT] +
-			// [guide + serialized window] (user-directed shape; the cache laws
-			// for it and the prefix-extension alternative live in test/part-g).
-			// mode "omit" skips the call entirely.
+			// The summary: one request in the PREFIX-EXTENSION shape (L2 —
+			// the cache laws live in test/part-g); the detached shape (L1) is
+			// the fallback. mode "omit" skips the call entirely.
 			let summary: string | undefined;
 			let usage: unknown;
+			let shape: "prefix-extension" | "detached" | undefined;
 			if (mode === "summary") {
 				const model = ctx.model;
 				const registry = ctx.modelRegistry;
@@ -337,28 +339,95 @@ export default function lazyCompact(pi: ExtensionAPI) {
 					);
 				if (!windowText.trim()) return fail("the window has no message content — nothing to summarize");
 
+				// Request shape = L2 PREFIX-EXTENSION (the part-g cache laws):
+				// replay the live request prefix VERBATIM — [system prompt +
+				// declared tools + the live context up to the window end] —
+				// with the compaction protocol + guide as the final user
+				// message. The goal: [start..end0][window] →
+				// [start..end0][new summary] with prefill ONLY for the summary
+				// part. The side call cache-reads everything but the guide and
+				// leaves the slot's pre-window KV intact, so the next main turn
+				// cache-hits [start..end0]. The old detached shape shared no
+				// prefix with the live context: it prefilled the whole window
+				// AND (single-slot servers) replaced the slot's KV, forcing the
+				// next main turn to re-prefill EVERYTHING — that defeated the
+				// feature's goal. Detached = fallback when the live-prefix
+				// inputs are unavailable (older pi); flagged in details/log.
+				//
 				// Timeout policy = pi's own, no bespoke timer: a hang is
 				// governed by the global HTTP idle timeout (settings
 				// httpIdleTimeoutMs — undici bodyTimeout/headersTimeout on
 				// EVERY pi LLM call; default 5 min, 0 = disabled), and the
-				// call dies with the run's abort signal (esc) — the same
-				// signal pi's agent loop passes to the main stream and to
-				// every tool. A per-call silence timer could only contradict
-				// that setting (stricter when it is looser, looser when it
-				// is disabled). A failed or cancelled call applies NOTHING.
+				// call dies with the run's abort signal (esc). A failed or
+				// cancelled call applies NOTHING.
+				const guideMsg = {
+					role: "user" as const,
+					content: buildPostfixGuideMessage({
+						guide,
+						spans: w.spans,
+						label: w.label,
+						since: p.since !== undefined ? String(p.since) : undefined,
+					}),
+					timestamp: Date.now(),
+				};
+				// The live prefix, replayed verbatim: system prompt (kept in step
+				// with what the provider sees), the DECLARED tool set (active
+				// names ∩ all tools — NOT ctx.tools, which is the wider callable
+				// set and would diverge the prefix at the tools), and the
+				// projection's messages up to the window end (agent.state.messages
+				// IS the projection — the request prefix).
+				const projection = (
+					sm as unknown as {
+						buildSessionProjection?: () => {
+							entries: Array<{ sourceEntry?: { id?: string }; messages?: Array<unknown> }>;
+							messages: Array<unknown>;
+						};
+					}
+				).buildSessionProjection?.call(sm);
+				const getSystemPrompt = (ctx as unknown as { getSystemPrompt?: () => string }).getSystemPrompt;
+				const getActiveTools = (ctx as unknown as { getActiveTools?: () => string[] }).getActiveTools;
+				const getAllTools = (
+					ctx as unknown as {
+						getAllTools?: () => Array<{ name: string; description: string; parameters: object }>;
+					}
+				).getAllTools;
+				const system = typeof getSystemPrompt === "function" ? getSystemPrompt.call(ctx) : undefined;
+				let declaredTools: Array<{ name: string; description: string; parameters: object }> | undefined;
+				if (typeof getActiveTools === "function" && typeof getAllTools === "function") {
+					const active = new Set(getActiveTools.call(ctx));
+					declaredTools = getAllTools
+						.call(ctx)
+						.filter((t) => active.has(t.name))
+						.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+				}
+				const offset = projection
+					? windowEndMessageOffset(projection.entries, w.targetIds[w.targetIds.length - 1])
+					: -1;
+				let summaryContext: { systemPrompt?: string; tools?: unknown; messages: unknown[] };
+				if (projection !== undefined && offset >= 0 && typeof system === "string" && declaredTools !== undefined) {
+					shape = "prefix-extension";
+					summaryContext = {
+						systemPrompt: system,
+						tools: declaredTools,
+						messages: [...projection.messages.slice(0, offset), guideMsg],
+					};
+				} else {
+					shape = "detached";
+					summaryContext = {
+						systemPrompt: POSTFIX_SYSTEM_PROMPT,
+						messages: [
+							{
+								role: "user" as const,
+								content: `${guide}\n\n--- WINDOW (being compacted) ---\n\n${windowText}`,
+								timestamp: Date.now(),
+							},
+						],
+					};
+				}
 				try {
 					const stream = registry.streamSimple(
 						model,
-						{
-							systemPrompt: POSTFIX_SYSTEM_PROMPT,
-							messages: [
-								{
-									role: "user" as const,
-									content: `${guide}\n\n--- WINDOW (being compacted) ---\n\n${windowText}`,
-									timestamp: Date.now(),
-								},
-							],
-						},
+						summaryContext as Parameters<typeof registry.streamSimple>[1],
 						{ signal },
 					);
 					for await (const _ev of stream) {
@@ -421,6 +490,7 @@ export default function lazyCompact(pi: ExtensionAPI) {
 				ts: Date.now(),
 				summaryPreview: summary ? summary.slice(0, 200) : undefined,
 				tokensApprox,
+				shape,
 			};
 			pi.appendEntry(POSTFIX_LOG_CUSTOM_TYPE, logData);
 			if (usage) {
@@ -453,7 +523,7 @@ export default function lazyCompact(pi: ExtensionAPI) {
 							(summary ? `\n\nSummary applied (echo):\n${truncate(summary, 2000)}` : ""),
 					},
 				],
-				details: { from: w.fromId, to: w.toId, spans: w.spans, mode, targets: w.targetIds.length, tokensApprox },
+				details: { from: w.fromId, to: w.toId, spans: w.spans, mode, targets: w.targetIds.length, tokensApprox, shape },
 			};
 		},
 	});

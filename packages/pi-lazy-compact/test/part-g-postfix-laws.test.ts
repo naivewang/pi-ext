@@ -1,14 +1,24 @@
 /**
- * PART G — post-fix cache laws: what the standalone compaction request costs,
- * measured with the same prefix-cache oracle as part-a/b/c (fake/provider.ts).
+ * PART G — post-fix cache laws: what the compaction request costs, measured
+ * with the same prefix-cache oracle as part-a/b/c (fake/provider.ts).
  *
  * The post-fix replaces a window of settled turns with a summary via
  * append-only context edits. Two request shapes were on the table:
  *
- *   L1 DETACHED (user-directed default): a separate request —
+ *   L1 DETACHED: a separate request —
  *      [POSTFIX_SYSTEM_PROMPT] + [guide + serialized window].
  *   L2 PREFIX-EXTENSION (the part-a hot shape, scoped to the window):
  *      [SYSTEM] + [live tools] + [context up to window end] + [guide].
+ *
+ * SHAPE STATUS (0.5.0): L2 is the RUNTIME DEFAULT. The detached L1 shape
+ * shared no prefix with the live context, so on a single-slot server
+ * (-np 1 — field-confirmed via /props total_slots=1 on the user's llama.cpp
+ * backend) it prefilled the whole window AND replaced the slot's KV, forcing
+ * the next main turn to re-prefill EVERYTHING — defeating the feature's
+ * goal: [start..end0][window] → [start..end0][new summary], prefill ONLY
+ * for the summary part. L1 remains the fallback for pi versions lacking the
+ * live-prefix inputs (getSystemPrompt/getActiveTools/getAllTools/
+ * buildSessionProjection), flagged in details/log.
  *
  * What is proven here (structural — no real LLM):
  *
@@ -20,21 +30,29 @@
  *       (the oracle's persistent prompt-cache is the best case, and even it
  *       only credits the prefix up to the first edit).
  *   L2  the prefix-extension call cache-reads every live request up to the
- *       window end; only the guide is fresh. It keeps the slot warm.
+ *       window end; only the guide is fresh. It keeps the slot warm — this
+ *       is the shape that delivers the goal: the side call pays only for the
+ *       guide, and the next main turn's prefill is bounded to the summary
+ *       part ([start..end0] stays a cache hit).
  *   L3  the tool-template trap (C3) applies to post-fix too: a side request
  *       that drops or changes the tool list loses the hot prefix — the
- *       prefix-extension shape MUST replay the live tools verbatim.
+ *       prefix-extension shape MUST replay the live tools verbatim. (The
+ *       runtime replays the DECLARED set — active names ∩ all tools —
+ *       because ctx.tools is the wider callable set; replaying it verbatim
+ *       would diverge the prefix at the tools.)
  *   L4  the EDIT itself is shape-independent: after the window is replaced,
  *       the next main request re-prefills from the first edited entry in
  *       BOTH shapes — that cost is intrinsic to post-fix (context changed
- *       mid-stream), not a property of the side call.
+ *       mid-stream), not a property of the side call. In the default shape
+ *       it is the WHOLE post-fix prefill cost: [new summary] + the turn's
+ *       own new content.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeGrownScenario, SYSTEM, BASE_TOOLS } from "./fake/agent.ts";
 import { serializeMessage, type Prompt, type RequestRecord } from "./fake/provider.ts";
-import { POSTFIX_SYSTEM_PROMPT } from "../extensions/postfix-core.ts";
+import { POSTFIX_SYSTEM_PROMPT, buildPostfixGuideMessage } from "../extensions/postfix-core.ts";
 
 const GUIDE =
 	"Keep: the backoff decision and why, the exact test output of step 2, and the open question about the scheduler config. Drop: the intermediate compile chatter.";
@@ -112,9 +130,13 @@ test("L2 prefix-extension: the side call cache-reads the live context; only the 
 	const s = makeGrownScenario(4);
 	const msgs = s.session.projectContext();
 
+	// The runtime's guide message: protocol + window locator + guide (the
+	// live system prompt cannot carry the protocol — it must be replayed
+	// verbatim — so the protocol travels as the head of this message).
+	const guideMsg = buildPostfixGuideMessage({ guide: GUIDE, spans: 2, label: "add tests" });
 	const side = s.provider.complete(
 		"postfix prefix-ext",
-		{ system: SYSTEM, tools: BASE_TOOLS, messages: [...msgs.slice(0, WIN_END), { role: "user", content: GUIDE }] },
+		{ system: SYSTEM, tools: BASE_TOOLS, messages: [...msgs.slice(0, WIN_END), { role: "user", content: guideMsg }] },
 		{ response: SUMMARY },
 	);
 
@@ -123,7 +145,7 @@ test("L2 prefix-extension: the side call cache-reads the live context; only the 
 	// extension of the LAST live request — it extends an earlier one; the
 	// cache-read number is the meaningful metric.)
 	assert.equal(side.cacheRead, s.live[3].serialized.length);
-	assert.ok(side.freshInput <= GUIDE.length + 10, `only the guide is fresh (fresh=${side.freshInput})`);
+	assert.ok(side.freshInput <= guideMsg.length + 10, `only the guide message is fresh (fresh=${side.freshInput})`);
 
 	// L4: the edit cost is intrinsic — the post-edit main turn re-prefills
 	// from the first edited entry in BOTH shapes (same number as L1).

@@ -2,10 +2,12 @@
  * Part F — post-fix WIRING tests: the context_postfix tool against a mock
  * pi (tool capture, session with appendContextEdit, streamSimple mock).
  * The pure window logic is part-e; the cache laws are part-g. This file
- * proves the handler end to end: guards surface as tool errors, the
- * standalone request gets [guide + window], edits land on the RIGHT
- * entries (first carries the replacement, rest omitted), the log entry and
- * usage are recorded, and every failure path applies NOTHING.
+ * proves the handler end to end: guards surface as tool errors, the summary
+ * request replays the live prefix up to the window end + the guide message
+ * (prefix-extension shape — or the detached shape when the live-prefix
+ * inputs are unavailable), edits land on the RIGHT entries (first carries
+ * the replacement, rest omitted), the log entry and usage are recorded, and
+ * every failure path applies NOTHING.
  */
 
 import { test } from "node:test";
@@ -31,9 +33,11 @@ interface EditCall {
 
 interface StreamCall {
 	model: unknown;
-	context: { systemPrompt?: string; messages: Array<{ role: string; content: string }> };
+	context: { systemPrompt?: string; tools?: unknown; messages: Array<{ role: string; content: unknown }> };
 	options?: unknown;
 }
+
+const MOCK_SYSTEM = "MOCK LIVE SYSTEM PROMPT — what the provider sees";
 
 function msg(id: string, role: string, text: string): MockEntry {
 	return { id, type: "message", message: { role, content: [{ type: "text", text }] } };
@@ -59,7 +63,9 @@ interface StreamBehavior {
 	usage?: unknown;
 }
 
-function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: boolean; entries?: MockEntry[] } = {}) {
+function makeEnv(
+	opts: { behavior?: StreamBehavior; withAppendContextEdit?: boolean; noPrefixInputs?: boolean; entries?: MockEntry[] } = {},
+) {
 	const behavior = opts.behavior ?? {};
 	const entries = opts.entries ?? grown();
 	const edits: EditCall[] = [];
@@ -74,6 +80,18 @@ function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: bool
 	const sm: Record<string, unknown> = {
 		getBranch: () => entries,
 	};
+	if (!opts.noPrefixInputs) {
+		// Mirror pi's buildSessionProjection: { sourceEntry, messages }[] + the
+		// flat messages (agent.state.messages IS the projection — the request
+		// prefix the tool must replay verbatim).
+		sm.buildSessionProjection = () => {
+			const projected = entries.map((e) => ({
+				sourceEntry: e,
+				messages: e.type === "message" && e.message ? [e.message] : [],
+			}));
+			return { entries: projected, messages: projected.flatMap((p) => p.messages) };
+		};
+	}
 	if (opts.withAppendContextEdit !== false) {
 		sm.appendContextEdit = (targetId: string, replacement: { content: string } | null) => {
 			edits.push({ targetId, replacement });
@@ -97,7 +115,7 @@ function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: bool
 		appendUsage: (record: Record<string, unknown>) => usages.push(record),
 	};
 
-	const ctx = {
+	const ctx: Record<string, unknown> = {
 		sessionManager: sm,
 		model: { id: "mock-model", provider: "mock" },
 		modelRegistry: {
@@ -144,6 +162,15 @@ function makeEnv(opts: { behavior?: StreamBehavior; withAppendContextEdit?: bool
 			notify: (message: string) => notifs.push(message),
 		},
 	};
+	if (!opts.noPrefixInputs) {
+		ctx.getSystemPrompt = () => MOCK_SYSTEM;
+		ctx.getActiveTools = () => ["read", "bash"];
+		ctx.getAllTools = () => [
+			{ name: "read", description: "read files", parameters: { type: "object" } },
+			{ name: "bash", description: "run commands", parameters: { type: "object" } },
+			{ name: "callable-only", description: "callable but NOT declared — must be filtered out", parameters: { type: "object" } },
+		];
+	}
 
 	lazyCompact(pi as never);
 	const call = (params: unknown, signal: AbortSignal = new AbortController().signal) =>
@@ -171,19 +198,33 @@ test("the tool is registered with a stable name + snippet", () => {
 	assert.equal(env.renderers.has(POSTFIX_LOG_CUSTOM_TYPE), true, "postfix log renderer registered");
 });
 
-test("happy path: summary mode — one standalone request, edits land in place, log + usage recorded", async () => {
+test("happy path: summary mode — prefix-extension request, edits land in place, log + usage recorded", async () => {
 	const env = makeEnv({ behavior: { response: "Backoff chosen over fixed interval; step-2 tests green." } });
 	const res = await env.call({ turns: 1, guide: GUIDE });
 
-	// The standalone request: fixed system prompt + [guide + window].
+	// The request: PREFIX-EXTENSION shape — live system prompt + DECLARED
+	// tools + the live context up to the window end + the guide message.
 	assert.equal(env.streamCalls.length, 1);
 	const call = env.streamCalls[0];
-	assert.equal(call.context.systemPrompt, POSTFIX_SYSTEM_PROMPT);
-	const userMsg = call.context.messages[0];
-	assert.equal(userMsg.role, "user");
-	assert.ok(userMsg.content.includes(GUIDE), "the agent's guide heads the request");
-	assert.ok(userMsg.content.includes("add tests for the retry loop"), "the window is serialized in");
-	assert.ok(userMsg.content.includes("[Assistant]"), "faithful serialization shows roles");
+	assert.equal(call.context.systemPrompt, MOCK_SYSTEM, "the live system prompt is replayed verbatim");
+	assert.deepEqual(
+		(call.context.tools as Array<{ name: string }>).map((t) => t.name),
+		["read", "bash"],
+		"the DECLARED tool set is replayed (the wider callable set is filtered out)",
+	);
+	// Window (turns:1) = u2,a2 — the in-flight turn u3 is NOT in the prefix.
+	assert.equal(call.context.messages.length, 5, "prefix (u1,a1,u2,a2) + guide message");
+	assert.equal(call.context.messages[0].role, "user");
+	assert.ok(JSON.stringify(call.context.messages[0].content).includes("build the retry pipeline"), "the prefix replays the live context");
+	assert.equal(call.context.messages[3].role, "assistant", "the window's last entry is in the prefix");
+	const guideMsg = call.context.messages[4];
+	assert.equal(guideMsg.role, "user");
+	const guideText = guideMsg.content as string;
+	assert.ok(guideText.includes(POSTFIX_SYSTEM_PROMPT), "the protocol heads the guide message (the system prompt cannot be replaced)");
+	assert.ok(guideText.includes(GUIDE), "the agent's guide is in the guide message");
+	assert.ok(guideText.includes("add tests for the retry loop"), "the locator anchors the window's first user text");
+	assert.ok(guideText.includes("most recent 1 whole turn cycle"), "the locator gives the turn count");
+	assert.equal((res.details as { shape?: string }).shape, "prefix-extension");
 
 	// Edits: the window (turn 2 — the in-flight turn u3 is NOT a candidate).
 	assert.deepEqual(
@@ -200,9 +241,10 @@ test("happy path: summary mode — one standalone request, edits land in place, 
 	// Log entry + usage + notify + result.
 	assert.equal(env.appended.length, 1);
 	assert.equal(env.appended[0].type, POSTFIX_LOG_CUSTOM_TYPE);
-	const log = env.appended[0].data as { mode: string; spans: number; from: string; to: string };
+	const log = env.appended[0].data as { mode: string; spans: number; from: string; to: string; shape?: string };
 	assert.equal(log.mode, "summary");
 	assert.equal(log.spans, 1);
+	assert.equal(log.shape, "prefix-extension");
 	assert.equal(env.usages.length, 1);
 	assert.equal(env.usages[0].kind, "postfix");
 	assert.ok(env.notifs.some((n) => n.includes("post-fix")));
@@ -215,6 +257,9 @@ test("since selector works end to end", async () => {
 	const env = makeEnv();
 	const res = await env.call({ since: "RETRY", guide: GUIDE });
 	assert.ok(res.content[0].text.includes("u1→a2"), "window spans both settled turns");
+	const guideText = env.streamCalls[0].context.messages[4].content as string;
+	assert.ok(guideText.includes("RETRY"), "the since anchor locates the window");
+	assert.equal(env.streamCalls[0].context.messages.length, 5, "prefix (u1,a1,u2,a2) + guide message");
 	assert.deepEqual(env.edits.map((e) => e.targetId), ["u1", "a1", "u2", "a2"]);
 	assert.match(env.edits[0].replacement!.content, /^\[post-fix · compacted 2 turns/);
 	assert.deepEqual(
@@ -222,6 +267,26 @@ test("since selector works end to end", async () => {
 		[null, null, null],
 		"the rest of the window is omitted",
 	);
+});
+
+test("fallback: pi without the live-prefix inputs → detached shape, edits still land", async () => {
+	// Older pi (no getSystemPrompt/getActiveTools/getAllTools/buildSessionProjection):
+	// the detached shape is the graceful degradation — the protocol IS the
+	// system prompt, the window is serialized into the user message. Flagged
+	// in details/log so the cache cost is visible.
+	const env = makeEnv({ noPrefixInputs: true });
+	const res = await env.call({ turns: 1, guide: GUIDE });
+	assert.equal(env.streamCalls.length, 1);
+	const call = env.streamCalls[0];
+	assert.equal(call.context.systemPrompt, POSTFIX_SYSTEM_PROMPT, "detached shape: the fixed protocol is the system prompt");
+	const userMsg = call.context.messages[0];
+	const text = JSON.stringify(userMsg.content);
+	assert.ok(text.includes(GUIDE), "the guide heads the request");
+	assert.ok(text.includes("--- WINDOW (being compacted) ---"), "the window is serialized in");
+	assert.equal((res.details as { shape?: string }).shape, "detached");
+	assert.deepEqual(env.edits.map((e) => e.targetId), ["u2", "a2"], "edits land regardless of shape");
+	const log = env.appended[0].data as { shape?: string };
+	assert.equal(log.shape, "detached");
 });
 
 test("omit mode: no standalone call, window omitted, marker says so", async () => {

@@ -281,6 +281,44 @@ hangs are governed by `httpIdleTimeoutMs` like every other pi request, and
 an aborted call returns a clean `cancelled (aborted)` tool error with nothing
 applied. `POSTFIX_SILENCE_TIMEOUT_MS` is removed; part-f pins the abort path.
 
+### Postfix shape — prefix extension: prefill ONLY the summary part
+
+The 0.4.0 post-fix issued a **detached** request — `[POSTFIX_SYSTEM_PROMPT] +
+[guide + serialized window]` — that shared no prefix with the live context.
+On a single-slot server (`-np 1` — field-confirmed via `/props
+total_slots=1` on the llama.cpp backend) that defeated the feature's goal:
+the detached call prefilled the whole window *and* replaced the slot's KV, so
+the next main turn re-prefilled EVERYTHING.
+
+The goal, restated: `[start..end0][window]` → `[start..end0][new summary]`,
+with prefill happening **only for the summary part**. So the summary request
+now replays the live prefix verbatim (part-g's L2 — the runtime default):
+
+```
+[getSystemPrompt() + declared tools + live context up to window end + guide message]
+```
+
+The side call **cache-reads everything but the guide** (fresh prefill = the
+guide alone), keeps the slot warm with the live prefix (no eviction), and the
+next main turn cache-hits `[start..end0]` — the only post-fix prefill is
+`[new summary]` + the turn's own new content (L4 — intrinsic to any
+mid-context edit, and now the WHOLE cost).
+
+For the replay to be exact: the **system prompt** comes from
+`ctx.getSystemPrompt()` (pi keeps it in step with what the provider sees; the
+compaction protocol moves to the head of the guide message — replacing the
+system prompt would diverge the prefix at position 0); the **tools** are the
+DECLARED set (`getActiveTools()` ∩ `getAllTools()`) — not `ctx.tools`, the
+wider callable set, which would diverge the prefix at the tools (L3); the
+**messages** come from `buildSessionProjection()` (`agent.state.messages` IS
+the projection), cut at the window's last entry. The guide message carries a
+window locator (turn count + the window's first user text) — the edit
+replaces exactly the resolved entries, so the model must know which turns
+are the window.
+
+The detached shape remains as a **fallback** for pi versions lacking these
+inputs — flagged `shape: "detached"` in details/log.
+
 Pure logic + tests: `lazy-compact-core.ts` (`resolveTailStart`,
 `detectDegeneration`, rolling records in `buildSpillDoc`/`parseSpillDoc`);
 `test/part-h-spill-memory.test.ts` (history + round-trip, tail resolution,
@@ -294,8 +332,9 @@ spiral skip, canary signatures); part-d updated for the record format.
 > from here through Part C was retired in 0.3.0 (compaction is now zero-LLM).
 > Its proofs still matter: the prefix-extension law they established governs
 > the current design — `history_pull` results are tail-appended, the tool
-> template stays pinned, and `context_postfix`'s detached call is measured
-> against the same laws (part-g). The fake infra + part-a–d tests remain in
+> template stays pinned, and `context_postfix`'s summary call is measured
+> against the same laws (part-g) — its 0.5.0 prefix-extension shape IS that
+> law applied to post-fix. The fake infra + part-a–d tests remain in
 > `test/` as the proof harness.
 
 Prefix caches are keyed on the exact token prefix. Today's pi compaction:
@@ -481,9 +520,11 @@ no pi core changes needed:
   no pi imports) compacts the N most recent settled turns with an
   agent-guided summary, applied as append-only `context_edit` entries.
   Failure-safe: any problem → zero edits applied, loud tool error, window
-  intact. The detached call carries the tool call's abort signal and is
-  governed by pi's global HTTP idle timeout like every other request (0.5.0
-  removed the bespoke silence timer).
+  intact. The summary call (0.5.0: prefix-extension shape — replays the live
+  prefix so prefill hits only the summary part; the detached call is the
+  fallback) carries the tool call's abort signal and is governed by pi's
+  global HTTP idle timeout like every other request (0.5.0 removed the
+  bespoke silence timer).
 - **Diagnostics** — `scripts/spill-anatomy.mjs <session.jsonl>` (per
   compaction: doc size, nesting depth, kept-tail size, next turn's usage)
   and `scripts/tool-focus.mjs <session.jsonl>` (per-turn context size,

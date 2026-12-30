@@ -43,9 +43,15 @@ export const POSTFIX_MIN_SUMMARY_CHARS = 40;
 // with the run's abort signal, exactly like pi's own agent requests.
 
 /**
- * Fixed protocol for the standalone request. Kept constant for the life of
- * the session — the tool list and prompt shapes are stable prefixes (the
- * part-c cache laws); nothing here may drift per call.
+ * Fixed compaction protocol. Kept constant for the life of the session —
+ * the tool list and prompt shapes are stable prefixes (the part-c cache
+ * laws); nothing here may drift per call.
+ *
+ * In the DEFAULT prefix-extension shape (L2) this text travels as the head
+ * of the guide message, NOT as the system prompt: the live system prompt
+ * must be replayed verbatim or the wire prefix diverges at position 0 and
+ * the cache is lost. (It is still the system prompt of the detached L1
+ * fallback shape, used only when the live-prefix inputs are unavailable.)
  */
 export const POSTFIX_SYSTEM_PROMPT = `You are compacting a WINDOW of a coding session. Your summary will REPLACE those turns in the model's context — the original turns remain in the session file and can be re-read on demand, so be faithful and sufficient, not byte-complete.
 
@@ -57,6 +63,62 @@ Preserve, in the priority order the agent's guide gives:
 - anything the guide flags as important
 
 Rules: do NOT continue the conversation, answer the last user message, or start new work. Do NOT invent details. Output ONLY the summary text (plain markdown).`;
+
+export interface PostfixGuideMessageOptions {
+	/** The agent's guide: what must survive the compaction. */
+	guide: string;
+	/** Whole turns (spans) in the window — the turns: selector. */
+	spans: number;
+	/** First user text of the window — the locator anchor (the window label). */
+	label: string;
+	/** The since: anchor text, when the window was selected by since. */
+	since?: string;
+}
+
+/**
+ * The guide message that ENDS the prefix-extension request. The window is
+ * in place (the live context up to its end is the cache-read prefix), so
+ * the model must be told exactly which turns are the window — the edit
+ * replaces precisely the resolved entries, and a summary of the wrong
+ * range would misrepresent the replaced span. Locator: turn count + the
+ * window's first user text.
+ */
+export function buildPostfixGuideMessage(o: PostfixGuideMessageOptions): string {
+	const anchor = o.label.length > 160 ? `${o.label.slice(0, 160)}…` : o.label;
+	const locator =
+		o.since !== undefined
+			? `the settled turns after the point you marked ("${o.since}"), up to the most recent settled turn`
+			: `the most recent ${o.spans} whole turn cycle${o.spans === 1 ? "" : "s"}, beginning with the user message: "${anchor}"`;
+	return `${POSTFIX_SYSTEM_PROMPT}
+
+---
+
+The WINDOW to compact is ${locator}. The in-flight turn that follows the window is NOT part of it — do not summarize it.
+
+What must survive, per the agent's guide:
+${o.guide}`;
+}
+
+/**
+ * Message offset just past the window's last entry in a session projection
+ * (the { sourceEntry, messages }[] the projection exposes). The
+ * prefix-extension request replays the projection's messages up to this
+ * offset VERBATIM — that region is the cache-read prefix ([start..end0]).
+ * Returns -1 when the target entry is not in the projection (the caller
+ * then falls back to the detached shape).
+ */
+export function windowEndMessageOffset(
+	entries: ReadonlyArray<{ sourceEntry?: { id?: string } | undefined; messages?: ReadonlyArray<unknown> | undefined }>,
+	lastTargetId: string,
+): number {
+	let offset = 0;
+	for (const e of entries) {
+		const n = e.messages?.length ?? 0;
+		if (e.sourceEntry?.id === lastTargetId) return offset + n;
+		offset += n;
+	}
+	return -1;
+}
 
 // ---------------------------------------------------------------------------
 // Window resolution (the guards)
@@ -243,4 +305,6 @@ export interface PostfixLogData {
 	summaryPreview?: string;
 	/** Rough freed-context estimate (mode "summary": serialized window chars / 4). */
 	tokensApprox?: number;
+	/** Which request shape produced the summary (mode "summary"). */
+	shape?: "prefix-extension" | "detached";
 }

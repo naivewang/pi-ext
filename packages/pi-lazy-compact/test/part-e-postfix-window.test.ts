@@ -9,8 +9,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildSpans, type EntryLike } from "../extensions/lazy-compact-core.ts";
 import {
+	buildPostfixGuideMessage,
 	buildPostfixReplacement,
 	resolvePostfixWindow,
+	windowEndMessageOffset,
 	POSTFIX_MIN_SUMMARY_CHARS,
 	POSTFIX_SYSTEM_PROMPT,
 } from "../extensions/postfix-core.ts";
@@ -226,10 +228,44 @@ test("replacement (omit mode): no summary call happened — marker says so, guid
 });
 
 test("protocol constants are stable (the tool template / prompt shape law)", () => {
-	// The standalone request's system prompt must not drift per call — it is
-	// part of the stable-prefix economics (part-c laws). These assertions are
-	// the tripwire: change the prompt deliberately, update them deliberately.
+	// The compaction protocol must not drift per call — it is part of the
+	// stable-prefix economics (part-c laws) and heads the guide message in the
+	// prefix-extension shape. These assertions are the tripwire: change the
+	// prompt deliberately, update them deliberately.
 	assert.ok(POSTFIX_SYSTEM_PROMPT.includes("REPLACE those turns"));
 	assert.ok(POSTFIX_SYSTEM_PROMPT.includes("Output ONLY the summary text"));
 	assert.equal(POSTFIX_MIN_SUMMARY_CHARS, 40);
+});
+
+test("buildPostfixGuideMessage: protocol + window locator + guide", () => {
+	const m = buildPostfixGuideMessage({ guide: "keep X", spans: 2, label: "first user text" });
+	assert.ok(m.startsWith(POSTFIX_SYSTEM_PROMPT), "the protocol heads the message (the live system prompt cannot be replaced)");
+	assert.ok(m.includes("most recent 2 whole turn cycles"), "turn-count locator");
+	assert.ok(m.includes('"first user text"'), "anchor locator");
+	assert.ok(m.includes("keep X"), "the agent's guide");
+	assert.ok(m.includes("NOT part of it"), "the in-flight turn is excluded");
+
+	const m1 = buildPostfixGuideMessage({ guide: "g", spans: 1, label: "L" });
+	assert.ok(m1.includes("most recent 1 whole turn cycle,"), "singular turn count");
+
+	const ms = buildPostfixGuideMessage({ guide: "g", spans: 3, label: "L", since: "ANCHOR" });
+	assert.ok(ms.includes('"ANCHOR"'), "the since anchor locates the window");
+
+	const mLong = buildPostfixGuideMessage({ guide: "g", spans: 1, label: "x".repeat(300) });
+	assert.ok(mLong.includes("…"), "a long label is truncated");
+	assert.ok(!mLong.includes("x".repeat(200)), "the truncation actually bounds the anchor");
+});
+
+test("windowEndMessageOffset: offset past the window's last entry", () => {
+	const entries = [
+		{ sourceEntry: { id: "e1" }, messages: [{}] },
+		{ sourceEntry: { id: "e2" }, messages: [{}] },
+		{ sourceEntry: { id: "e3" }, messages: [] }, // a non-message entry: contributes nothing
+		{ sourceEntry: { id: "e4" }, messages: [{}] },
+	];
+	assert.equal(windowEndMessageOffset(entries, "e2"), 2, "offset past e2 = its two messages");
+	assert.equal(windowEndMessageOffset(entries, "e3"), 2, "an empty entry adds nothing");
+	assert.equal(windowEndMessageOffset(entries, "e4"), 3, "offset past the last entry (e3 contributes nothing)");
+	assert.equal(windowEndMessageOffset(entries, "nope"), -1, "unknown target → fallback");
+	assert.equal(windowEndMessageOffset([], "x"), -1);
 });

@@ -265,21 +265,12 @@ appended to the conversation as context, and a side turn must not touch
 mutable context at all. `/qqro` can still read the spill dump files with
 `read`. The decision is pinned by a regression test in pi-qq.
 
-### Postfix timeout — pi's own timeout, not a bespoke timer
+Pure logic + tests: `lazy-compact-core.ts` (`resolveTailStart`,
+`detectDegeneration`, rolling records in `buildSpillDoc`/`parseSpillDoc`);
+`test/part-h-spill-memory.test.ts` (history + round-trip, tail resolution,
+spiral skip, canary signatures); part-d updated for the record format.
 
-The standalone `context_postfix` request used to carry its own hard-coded
-2-minute silence timer (0.4.0's "qq pattern"). That was a second timeout
-policy living next to pi's: pi governs every LLM call with a **global HTTP
-idle timeout** (the `httpIdleTimeoutMs` setting — undici `bodyTimeout`/
-`headersTimeout` on the shared dispatcher; default 5 min, `0` disables it)
-plus the **run's abort signal** (esc). A bespoke timer can only contradict
-that setting — stricter when it is looser (killing a slow-but-active local
-model call), looser when it is disabled (overriding an explicit choice). So
-the timer is gone: the request now carries the tool call's abort signal (the
-same signal pi's agent loop passes to the main stream and to every tool),
-hangs are governed by `httpIdleTimeoutMs` like every other pi request, and
-an aborted call returns a clean `cancelled (aborted)` tool error with nothing
-applied. `POSTFIX_SILENCE_TIMEOUT_MS` is removed; part-f pins the abort path.
+## 0.5.2 — postfix: prefix-extension shape + pi's own timeout
 
 ### Postfix shape — prefix extension: prefill ONLY the summary part
 
@@ -319,10 +310,21 @@ are the window.
 The detached shape remains as a **fallback** for pi versions lacking these
 inputs — flagged `shape: "detached"` in details/log.
 
-Pure logic + tests: `lazy-compact-core.ts` (`resolveTailStart`,
-`detectDegeneration`, rolling records in `buildSpillDoc`/`parseSpillDoc`);
-`test/part-h-spill-memory.test.ts` (history + round-trip, tail resolution,
-spiral skip, canary signatures); part-d updated for the record format.
+### Postfix timeout — pi's own timeout, not a bespoke timer
+
+The standalone `context_postfix` request used to carry its own hard-coded
+2-minute silence timer (0.4.0's "qq pattern"). That was a second timeout
+policy living next to pi's: pi governs every LLM call with a **global HTTP
+idle timeout** (the `httpIdleTimeoutMs` setting — undici `bodyTimeout`/
+`headersTimeout` on the shared dispatcher; default 5 min, `0` disables it)
+plus the **run's abort signal** (esc). A bespoke timer can only contradict
+that setting — stricter when it is looser (killing a slow-but-active local
+model call), looser when it is disabled (overriding an explicit choice). So
+the timer is gone: the request now carries the tool call's abort signal (the
+same signal pi's agent loop passes to the main stream and to every tool),
+hangs are governed by `httpIdleTimeoutMs` like every other pi request, and
+an aborted call returns a clean `cancelled (aborted)` tool error with nothing
+applied. `POSTFIX_SILENCE_TIMEOUT_MS` is removed; part-f pins the abort path.
 
 ---
 
